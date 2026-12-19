@@ -1,0 +1,232 @@
+# legy-mock-proxy
+
+LINE legy サーバーのモック + MITM proxy。フロー単位（host / path / method /
+thrift method）で **通過 (passthrough) / 書き換え (rewrite) / 全mock (mock)**
+を混在でき、補助として **tunnel**（TLS終端せず盲目転送）を持つ。
+設計は [DESIGN.md](DESIGN.md)。
+
+対象は2種:
+
+1. root化 Android + 独自root証明書を system trust store に導入済みの
+   LINE アプリ（実通信の一部通過・書き換え）
+2. linejs-app / linejs クライアント（全mock、plain HTTP）
+
+Node.js >= 22.18、依存ゼロ（Node標準のみ。証明書発行もDER手書き）。
+
+## 起動
+
+```sh
+cd ~/workspace/legy-mock-proxy
+
+# mock backend のみ（linejs-app 表示確認用、従来互換）
+npm start                       # http://127.0.0.1:8917
+
+# MITM proxy 込み
+node bin/legy-mock-proxy.mjs ca init  # ローカルCA生成 (~/.legy-mock-proxy/)
+node bin/legy-mock-proxy.mjs start --preset observe --log
+#   mock backend : http://127.0.0.1:8917
+#   CONNECT      : http://0.0.0.0:8918
+#   TLS直接      : 0.0.0.0:8943（hosts上書き / transparent 用。443へ寄せる場合は
+#                  proxyホスト側で iptables REDIRECT 443 -> 8943）
+```
+
+`start` の主なオプション:
+
+| オプション | 意味 |
+| --- | --- |
+| `--preset all-mock\|observe\|hybrid` | プリセット（既定 observe） |
+| `--config rules.json` | ルール設定ファイル（下記） |
+| `--hook hook.mjs` | JS hook（`onRequest(ctx)` / `onResponse(ctx)` を export） |
+| `--host 0.0.0.0` | bind先（既定 0.0.0.0。LAN公開になるので注意） |
+| `--port / --connect-port / --tls-port` | 8917 / 8918 / 8943 |
+| `--data-dir ~/.legy-mock-proxy` | CA保存先（秘密鍵0600、git管理外） |
+| `--allow 192.168.1.10,...` | クライアントIP allowlist |
+| `--capture flows.ndjson` | flowキャプチャ（NDJSON、tokenはマスク） |
+| `--capture-bodies` | キャプチャにbodyも含める（リプレイ用） |
+| `--unmask-tokens` | token類をマスクしない（明示時のみ） |
+| `--admin-token TOKEN` | admin APIトークン（`x-admin-token` ヘッダ） |
+| `--upstream-insecure` | 上流TLS証明書を検証しない（明示時のみ） |
+| `--log` | flowをstdoutへ |
+
+## プリセットとルール
+
+- `all-mock`: 全て mock backend へ（linejs-app 用）
+- `observe`: 全て passthrough + ログ
+- `hybrid`: CDN tunnel、`/SYNC4` `/P4` `/enc` obs は passthrough、他は passthrough
+
+ルール設定（JSON、first match wins）:
+
+```jsonc
+{
+  "defaultAction": "passthrough",
+  "rules": [
+    { "match": { "host": "*.line-scdn.net" }, "action": "tunnel" },
+    { "match": { "host": "legy-jp.line-apps.com", "path": "/S4",
+                 "thriftMethod": "getProfile" },
+      "action": "mock" },
+    { "match": { "thriftMethod": "sendMessage" },
+      "action": "rewrite",
+      "rewrite": { "request": [
+        { "op": "thriftSet", "field": "message.text", "value": "[rewritten]" }
+      ] } },
+    { "match": { "path": "/blocked" }, "action": "block", "blockStatus": 403 },
+    { "match": { "path": "/P4" }, "action": "delay", "delayMs": 5000 }
+  ]
+}
+```
+
+- match: `host`（glob）、`path`（prefix、または `/正規表現/`）、`method`、
+  `header`、`thriftMethod`（decodeできた場合）
+- action: `mock` / `passthrough` / `tunnel` / `rewrite` / `block` / `delay`
+  （rewrite/delay は `"target": "mock"` で mock backend 宛にもできる）
+- rewrite op: `headerSet` / `headerDelete` / `statusSet` /
+  `bodyReplace`（正規表現）/ `jsonSet` / `jsonDelete`（`$.a.b[0]` 形式）/
+  `thriftSet` / `thriftDelete`（field は fidパス `"2.10"` か
+  `message.text` 等のエイリアス）。thrift は未知fieldを落とさない
+  genericツリーで lossless に再encodeする。
+- rewrite 対象は 8 MiB 以下のみバッファ。超えたら passthrough に落ちて
+  flowログに残る。push/long-poll（`/P4` `/SYNC4` `/PUSH/`）と OBS
+  大容量はストリーミング転送（全バッファしない）。
+
+### 見える範囲（正直な線引き）
+
+| 対象 | 通過 | 書き換え |
+| --- | --- | --- |
+| Thrift RPC（`/S4` 等、平文） | ○ | ○ |
+| JSON API | ○ | ○ |
+| `/enc`（LEGY暗号化）実アプリ分 | ○（body不透明） | × |
+| `/enc` mockクライアント分（mock鍵ペア） | ○ | ○ |
+| E2EE chunk | ○（不透明） | × |
+| OBS binary | ○ | △（ヘッダ/メタデータのみ） |
+
+実アプリの `/enc` は AES鍵が LINE 公開鍵で RSA-OAEP wrap されており
+秘密鍵が無いため内側は復号不可。HTTP層の素通しのみ。
+
+## admin API（proxy、loopbackのみ）
+
+```
+GET  http://127.0.0.1:8918/__proxy__/health
+GET  http://127.0.0.1:8918/__proxy__/rules
+POST http://127.0.0.1:8918/__proxy__/rules    { defaultAction, rules }
+POST http://127.0.0.1:8918/__proxy__/preset   { preset: "all-mock" }
+GET  http://127.0.0.1:8918/__proxy__/flows?limit=100
+POST http://127.0.0.1:8918/__proxy__/replay   { target: "mock"|"upstream", limit }
+```
+
+flowログの token類（`x-line-access` 等）は既定でマスク。
+
+## Android 側手順
+
+1. CA生成と export:
+   ```sh
+   node bin/legy-mock-proxy.mjs ca init
+   node bin/legy-mock-proxy.mjs ca export   # ~/.legy-mock-proxy/export/<hash>.0
+   ```
+2. root で system trust store へ導入する。user store だけではアプリが
+   信頼しない場合があるため system store 前提。
+   - Android 13以前: `/system/etc/security/cacerts/<hash>.0` へ配置
+     （所有者 root:root、権限 0644、SELinux context
+     `u:object_r:system_file:s0`）。
+   - Android 14以降: APEX conscrypt store（`/apex/com.android.conscrypt/cacerts/`）
+     が使われるため、Magisk モジュール方式か、起動時に tmpfs を
+     bind mount して既存CA + 独自CAを載せる方式が必要。
+   - 再起動後、ブラウザで proxy 経由 HTTPS が警告なしで開くことを確認。
+3. 入口方式を選択（優先順位 hosts上書き > transparent > CONNECT）:
+   - **hosts上書き（推奨）**: 端末 `/etc/hosts` で対象hostを proxy IP へ。
+     アプリは 443 へ接続するので proxy 側 443 で受けるか
+     `iptables REDIRECT 443 -> 8943` する。
+     ```
+     192.168.x.x  legy-jp.line-apps.com legy.line-apps.com legy-backup.line-apps.com
+     192.168.x.x  gf.line.naver.jp obs.line-apps.com
+     ```
+   - **transparent**: 端末 `iptables -t nat OUTPUT -p tcp --dport 443 -j REDIRECT --to-ports <proxy>`
+     で全TLSを寄せ、SNIで判別。allowlist外は tunnel ルールにしておく。
+   - **Wi-Fi proxy（CONNECT）**: Wi-Fi設定で proxy host:8918 を指定。
+     アプリが system proxy を尊重するかは未検証。
+4. **Private DNS を無効化**（DoTは hosts を迂回しないが検証条件を揃える。
+   アプリ内DoHがあると hosts が迂回される）。
+5. **QUIC (UDP 443) を DROP** して TCP/TLS へ fallback させる
+   （proxyできない。通話の PLANET UDP は対象外）。
+6. LINE アプリを再起動し、`observe` プリセットで flow が見えるか確認。
+   証明書提示直後の切断が続く host は pinning 疑いとして自動で
+   tunnel へ fallback し、flowログに `tunnel-fallback` と残る。
+   **pinning回避そのものは実装範囲外。**
+7. 目的に応じて hybrid / カスタムルールへ切り替える
+   （admin APIで実行時切替可）。
+
+上流解決は hosts汚染回避のため DoH（既定 1.1.1.1 dns-json）で行い、
+SNI/Host は元のhostのまま送る。ALPNは下流・上流とも http/1.1 のみ。
+
+## mock backend（全mock / linejs-app 用）
+
+plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
+これを渡し、ブックマークレット起動ページは `http://127.0.0.1:8917/sn`
+（同一オリジン。CORSヘッダは付けない）。
+
+- エラーページ再現: `GET /sn` `/eg` `/ext/note/nt` → 400 nginx風HTML、
+  `/hm` → 400、`/api/v3p/rs` `/api/v4p/rs` `/api/v3/TalkService.do` →
+  404 `NOT ALLOWED`。CSP/X-Frame-Optionsなし。
+- Thrift RPC: `/S4` `/SYNC4` `/P4` `/RE4` `/acct/lgn/sq/v1`
+  `/EXT/auth/tokenrefresh/v1` 等。QRログイン（legacy opaque token /
+  Token V3 両経路、deviceで切替）、emailログイン（loginZ/loginV2）、
+  getProfile、friends/chats/履歴、sendMessage、既読、react、unsend、
+  sync。E2EEメッセージ1件（chunks付き、復号はlinejs担当）を含む。
+- LEGY `/enc`: mock鍵ペアで復号・暗号化応答。公開鍵は
+  `GET /__mock__/legy-public-key`。**無改変linejsはLINE公開鍵へ暗号化する
+  ため復号できず、実サーバー同様に空404を返す**（mockクライアントは
+  `src/client-fetch.mjs` の `createMockFetch(baseUrl, { legyPublicKeyPem })`
+  を使い、linejs側は `legy: { encrypted: false }` にすること）。
+- compact送信 `/CA5`（平文）/ `/ECA5`（E2EE）。
+- OBS: `POST /obs/*` `/r/*` アップロード、`GET /r/talk/m/<id>` ダウンロード、
+  スタンプ/画像プレースホルダ `GET /stickers/*`（1x1 PNG、`<img>` 用）。
+- mockログイン情報: QR PIN `123456` /
+  email `mock@example.invalid` + `mock-password`（pincode `114514`）。
+  tokenは `mock-legacy-token-...` / JWT `alg:none` + `mock:true` で
+  mockと分かる形式。
+
+### mock管理API
+
+```
+GET  /__mock__/health
+GET  /__mock__/state            profile/friends/chats/messages/revision
+GET  /__mock__/requests         直近のリクエスト/RPCログ
+GET  /__mock__/legy-public-key  { publicKeyPem }
+POST /__mock__/reset
+POST /__mock__/inject-message   { from?, to?, text, contentType?, e2ee? }
+POST /__mock__/force-refresh    次の/S4で MUST_REFRESH_V3_TOKEN を1回返す
+```
+
+Node から linejs で接続する例（テスト参照）:
+
+```js
+import { createMockFetch } from "./src/client-fetch.mjs";
+// linejs: endpoint "legy-mock-proxy.local", fetch: createMockFetch(baseUrl),
+//         legy: { encrypted: false }
+```
+
+## テスト
+
+```sh
+npm test
+```
+
+実サーバー・実アカウントには接続しない自己完結構成。上流役に別インスタンスの
+mockを立て、curl `--cacert` / Nodeクライアントを proxy 経由で通し、
+passthrough・部分mock・thrift field書き換え・tunnel・pinning fallback・
+admin切替を検証する。linejs結合テスト（QR/emailログイン、profile〜送信〜
+新着、`/enc` 経由、token refresh、OBS、compact送信）も含む。
+
+## 安全ガード / 既知の制限
+
+- bindは LAN/localhost のみ想定。インターネットへ公開しないこと。
+  `--allow` で端末IPに絞れる。admin APIは loopback のみ
+  （+ 任意でトークン）。
+- proxyは token と平文（E2EE・実 `/enc` 内側を除く）を見る立場になる。
+  CA秘密鍵（`~/.legy-mock-proxy/ca-key.pem`、0600）とキャプチャの保管に注意。
+- 未検証: LINEアプリの pinning 有無、system proxy 尊重の有無、
+  ALPN http/1.1 強制でのアプリ動作（いずれも実機確認待ち）。
+- 通話（PLANET UDP）と QUIC は対象外。上流TLSフィンガープリントは
+  実アプリと異なる。
+- mock backend: Square/call/timeline/LIFF なし、group E2EE鍵は
+  `E2EE_RETRY_PLAIN`、状態はメモリ内のみ、push `/PUSH`（HTTP/2）は
+  未実装で sync polling を使う。

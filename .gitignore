@@ -1,0 +1,12 @@
+node_modules/
+dist/
+# CA・秘密鍵・キャプチャは絶対にコミットしない
+ca/
+data/
+captures/
+*.key
+*.pem
+*.ndjson
+.env
+.env.*
+!.env.example
