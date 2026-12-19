@@ -306,7 +306,7 @@ test("note REST: channel token, group/square list, CRUD, comment, like", async (
 	assert.equal(updated.json.result.post.title, "更新後タイトル");
 	assert.ok(updated.json.result.post.updatedAt >= post.updatedAt);
 
-	const commented = await noteFetch("/ext/note/nt/api/v57/post/comment/create.json", {
+	const commented = await noteFetch("/ext/note/nt/api/v57/comment/create.json", {
 		token: noteToken,
 		method: "POST",
 		body: { postId: post.postId, text: "コメントしました" },
@@ -319,14 +319,14 @@ test("note REST: channel token, group/square list, CRUD, comment, like", async (
 	);
 	assert.equal(comments.json.result.comments.length, 1);
 
-	const liked = await noteFetch("/ext/note/nt/api/v57/post/like/create.json", {
+	const liked = await noteFetch("/ext/note/nt/api/v57/like/create.json", {
 		token: noteToken,
 		method: "POST",
 		body: { postId: post.postId },
 	});
 	assert.equal(liked.json.result.post.likeCount, 1);
 	assert.equal(liked.json.result.post.likedByMe, true);
-	const likedAgain = await noteFetch("/ext/note/nt/api/v57/post/like/create.json", {
+	const likedAgain = await noteFetch("/ext/note/nt/api/v57/like/create.json", {
 		token: noteToken,
 		method: "POST",
 		body: { postId: post.postId },

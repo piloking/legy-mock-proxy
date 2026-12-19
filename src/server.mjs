@@ -2365,7 +2365,12 @@ export class LegyMock {
 	/** @param {import("node:http").IncomingMessage} req @param {URL} url @param {string} path @param {Buffer} body @param {SendJsonFn} sendJson */
 	#noteApi(req, url, path, body, sendJson) {
 		const prefix = path.startsWith("/sn/api/") ? "/sn" : "/ext/note/nt";
-		const endpoint = path.slice(prefix.length); // /api/v57/...
+		// Accept both /api/v57/comment|like/... (VoomEndpoints form, used by
+		// linejs-app adapter) and /api/v57/post/comment|like/... aliases.
+		const endpoint = path
+			.slice(prefix.length)
+			.replace("/api/v57/post/comment/", "/api/v57/comment/")
+			.replace("/api/v57/post/like/", "/api/v57/like/");
 		const token = req.headers["x-line-channeltoken"];
 		if (!token || !String(token).startsWith("mock-channel-token-")) {
 			return sendJson(401, { code: 401, message: "unauthorized", result: null });
@@ -2434,7 +2439,7 @@ export class LegyMock {
 				const [removed] = S.notes.splice(idx, 1);
 				return ok({ post: this.#noteDto(removed), deleted: true });
 			}
-			case "GET /api/v57/post/comment/getList.json": {
+			case "GET /api/v57/comment/getList.json": {
 				const note = findNote(postId);
 				if (!note) return fail(404, "post not found");
 				const comments = [...note.comments]
@@ -2442,7 +2447,7 @@ export class LegyMock {
 					.map((c) => this.#noteCommentDto(c));
 				return ok({ comments });
 			}
-			case "POST /api/v57/post/comment/create.json": {
+			case "POST /api/v57/comment/create.json": {
 				const note = findNote(postId);
 				if (!note) return fail(404, "post not found");
 				const comment = {
@@ -2455,13 +2460,13 @@ export class LegyMock {
 				note.comments.push(comment);
 				return ok({ comment: this.#noteCommentDto(comment), post: this.#noteDto(note) });
 			}
-			case "POST /api/v57/post/like/create.json": {
+			case "POST /api/v57/like/create.json": {
 				const note = findNote(postId);
 				if (!note) return fail(404, "post not found");
 				if (!note.likedBy.includes(SELF_MID)) note.likedBy.push(SELF_MID);
 				return ok({ post: this.#noteDto(note) });
 			}
-			case "POST /api/v57/post/like/cancel.json": {
+			case "POST /api/v57/like/cancel.json": {
 				const note = findNote(postId);
 				if (!note) return fail(404, "post not found");
 				note.likedBy = note.likedBy.filter((mid) => mid !== SELF_MID);
