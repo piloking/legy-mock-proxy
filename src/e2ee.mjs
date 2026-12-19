@@ -20,6 +20,7 @@ import {
 const X25519_PUB_DER_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
 const X25519_PRIV_DER_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
 
+/** @returns {{ publicKey: Buffer, privateKey: Buffer }} raw 32-byte X25519 keys */
 export function generateE2EEKeyPair() {
 	const { publicKey, privateKey } = generateKeyPairSync("x25519");
 	const pubDer = publicKey.export({ type: "spki", format: "der" });
@@ -30,6 +31,7 @@ export function generateE2EEKeyPair() {
 	};
 }
 
+/** @param {Buffer} privateKeyRaw @param {Buffer} publicKeyRaw @returns {Buffer} */
 function sharedSecret(privateKeyRaw, publicKeyRaw) {
 	const privateKey = createPrivateKey({
 		key: Buffer.concat([X25519_PRIV_DER_PREFIX, privateKeyRaw]),
@@ -44,6 +46,7 @@ function sharedSecret(privateKeyRaw, publicKeyRaw) {
 	return diffieHellman({ privateKey, publicKey });
 }
 
+/** @param {number} n @returns {Buffer} */
 const be32 = (n) => {
 	const b = Buffer.alloc(4);
 	b.writeInt32BE(n);
@@ -53,6 +56,9 @@ const be32 = (n) => {
 /**
  * Encrypt a text message from `from` to `to` (1:1, spec V2).
  * Returns chunks as Buffer[].
+ * @param {{ from: string, to: string, text: string, senderPrivateKey: Buffer,
+ *   senderKeyId: number, receiverPublicKey: Buffer, receiverKeyId: number }} input
+ * @returns {Buffer[]}
  */
 export function encryptE2EETextV2({ from, to, text, senderPrivateKey, senderKeyId, receiverPublicKey, receiverKeyId }) {
 	const shared = sharedSecret(senderPrivateKey, receiverPublicKey);

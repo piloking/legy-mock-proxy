@@ -5,7 +5,14 @@
 // - Answers Thrift RPC (compact protocol 4, binary protocol 3) for QR and
 //   email login, profile, friends, chats, message history, send/react/
 //   unsend/mark-read, sync polling, E2EE key registration/negotiation and
-//   token refresh.
+//   token refresh. Square RPC on /SQ1 (joined squares/chats, members,
+//   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend)
+//   and channel-token issue on /CH4 are included.
+// - Note REST JSON mock under /ext/note/nt/api/v57/... (group note) and
+//   /sn/api/v57/... (square note), gated by a mock channel token. This
+//   contract is defined with linejs-app and is NOT verified against the
+//   real server; GET /sn and GET /ext/note/nt keep the measured error
+//   pages.
 // - /enc speaks the LEGY encrypted transport with a mock RSA keypair.
 // - /obs/* and /r/* mock OBS upload/download; /stickers/* serves sticker
 //   placeholder images for <img> tags.
@@ -37,6 +44,70 @@ import {
 	generateLegyKeyPair,
 } from "./legy.mjs";
 
+/** @typedef {import("./types.mjs").NestedArray} NestedArray */
+/** @typedef {import("./types.mjs").ThriftStruct} ThriftStruct */
+/** @typedef {import("./types.mjs").RpcResult} RpcResult */
+/** @typedef {import("./types.mjs").MockMessage} MockMessage */
+/** @typedef {import("./types.mjs").MockChat} MockChat */
+/** @typedef {import("./types.mjs").MockFriend} MockFriend */
+/** @typedef {import("./types.mjs").MockOperation} MockOperation */
+/** @typedef {import("./types.mjs").MockSquare} MockSquare */
+/** @typedef {import("./types.mjs").MockSquareChat} MockSquareChat */
+/** @typedef {import("./types.mjs").MockSquareMember} MockSquareMember */
+/** @typedef {import("./types.mjs").MockSquareEvent} MockSquareEvent */
+/** @typedef {import("./types.mjs").MockNote} MockNote */
+/** @typedef {import("./types.mjs").MockNoteComment} MockNoteComment */
+/** @typedef {import("./types.mjs").NoteDto} NoteDto */
+/** @typedef {import("./types.mjs").NoteCommentDto} NoteCommentDto */
+
+/**
+ * @typedef {object} MockOptions
+ * @property {string} [qrPinCode]
+ * @property {string} [email]
+ * @property {string} [password]
+ * @property {string} [emailPinCode]
+ * @property {boolean} [acceptQrCertificate]
+ * @property {boolean} [forceRefreshOnce]
+ * @property {boolean} [log]
+ */
+
+/**
+ * @typedef {object} E2EEKeyEntry
+ * @property {number} keyId
+ * @property {Buffer} publicKey
+ * @property {Buffer} [privateKey]
+ * @property {number} [createdTime]
+ */
+
+/**
+ * Full mock state: seed structs plus runtime maps/logs.
+ * @typedef {import("./types.mjs").SeedState & {
+ *   tokens: Map<string, { kind: string, mid: string }>,
+ *   refreshTokens: Map<string, { mid: string }>,
+ *   sessions: Map<string, { pinCode: string, nonce: string, verified?: boolean }>,
+ *   certificates: Set<string>,
+ *   operations: MockOperation[],
+ *   revision: number,
+ *   messageSeq: bigint,
+ *   obsObjects: Map<string, { data: Buffer, contentType: string, params: Record<string, any> }>,
+ *   obsSeq: number,
+ *   selfE2EEKeys: E2EEKeyEntry[],
+ *   friendE2EEKeys: Map<string, E2EEKeyEntry>,
+ *   e2eeSeededFor: Set<number>,
+ *   verifiers: Map<string, { email: string, e2eePublicKey?: Buffer }>,
+ *   forceRefreshArmed: boolean,
+ *   requestLog: Record<string, any>[],
+ *   squareEvents: MockSquareEvent[],
+ *   squareEventSeq: number,
+ *   noteSeq: number,
+ *   noteCommentSeq: number,
+ *   channelTokens: Set<string>,
+ * }} MockState
+ */
+
+/** @typedef {(status: number, data: Buffer | string, headers?: Record<string, string>) => void} SendFn */
+/** @typedef {(status: number, obj: any) => void} SendJsonFn */
+
 const NGINX_400 =
 	"<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n" +
 	"<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx</center>\r\n" +
@@ -58,15 +129,48 @@ const PNG_1PX = Buffer.from(
 	"base64",
 );
 
+/** @param {Buffer | string} buf @returns {string} */
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
 
+/** First value of a possibly-array header.
+ * @param {string | string[] | undefined} value @returns {string | undefined} */
+function headerValue(value) {
+	return Array.isArray(value) ? value[0] : value;
+}
+
+/** @param {Record<string, any>} claims @returns {string} */
 function mockJwt(claims) {
 	const header = b64url(JSON.stringify({ alg: "none", typ: "JWT" }));
 	const payload = b64url(JSON.stringify(claims));
 	return `${header}.${payload}.${b64url("mock-signature")}`;
 }
 
+// Uniquely-named Square / Channel RPCs (sendMessage and unsendMessage are
+// shared with Talk and route by path /SQ1 instead).
+const SQUARE_METHODS = new Set([
+	"getJoinedSquares",
+	"getJoinedSquareChats",
+	"getSquareChatMembers",
+	"fetchSquareChatEvents",
+	"fetchMyEvents",
+	"markAsRead",
+	"reactToMessage",
+	"getSquare",
+	"getSquareChat",
+	"getSquareMember",
+	"destroyMessage",
+]);
+const CHANNEL_METHODS = new Set(["issueChannelToken", "approveChannelAndIssueChannelToken"]);
+
+// Note channel ids (group note / square note).
+export const NOTE_CHANNEL_ID = "1655599932";
+export const SQUARE_NOTE_CHANNEL_ID = "1657618623";
+
 let tokenCounter = 0;
+/** @param {MockState} state @param {"v3" | "legacy"} kind
+ * @returns {{ accessToken: string, refreshToken?: string,
+ *   durationUntilRefreshInSec?: number, tokenIssueTimeEpochSec?: number,
+ *   loginSessionId?: string }} */
 function issueTokens(state, kind) {
 	tokenCounter++;
 	const nowSec = Math.floor(Date.now() / 1000);
@@ -104,6 +208,7 @@ function issueTokens(state, kind) {
 	return { accessToken };
 }
 
+/** @param {ReturnType<typeof issueTokens>} t @returns {NestedArray} */
 function tokenV3Fields(t) {
 	return [
 		[11, 1, t.accessToken],
@@ -116,6 +221,26 @@ function tokenV3Fields(t) {
 }
 
 export class LegyMock {
+	/** @type {Required<MockOptions>} */
+	options;
+	/** @type {{ publicKeyPem: string, privateKeyPem: string }} */
+	legyKeys;
+	/** @type {{ publicKey: import("node:crypto").KeyObject,
+	 *   privateKey: import("node:crypto").KeyObject,
+	 *   jwk: import("node:crypto").JsonWebKey }} */
+	rsaKeys;
+	/** @type {MockState} */
+	state;
+	/** @type {import("node:http").Server} */
+	http;
+	/** @type {number} */
+	port;
+	/** @type {string} */
+	host;
+	/** @type {string} */
+	baseUrl;
+
+	/** @param {MockOptions} [options] */
 	constructor(options = {}) {
 		this.options = {
 			qrPinCode: options.qrPinCode ?? "123456",
@@ -149,6 +274,7 @@ export class LegyMock {
 		});
 	}
 
+	/** @returns {void} */
 	reset() {
 		const seed = seedState();
 		this.state = {
@@ -172,7 +298,23 @@ export class LegyMock {
 			verifiers: new Map(), // verifier -> { email, e2eePublicKey }
 			forceRefreshArmed: this.options.forceRefreshOnce,
 			requestLog: [],
+			// Square event log (fetchMyEvents / FORWARD chat events) and
+			// note id sequences. Seed square messages become seed events;
+			// fetchMyEvents without a syncToken baselines past them.
+			squareEvents: [],
+			squareEventSeq: 0,
+			noteSeq: 100,
+			noteCommentSeq: 100,
+			channelTokens: new Set(),
 		};
+		for (const m of seed.squareMessages) {
+			this.#pushSquareEvent({
+				type: this.#isSelfSquareMember(m.from) ? 1 : 0, // SEND / RECEIVE
+				squareChatMid: m.to,
+				message: m,
+				createdTime: m.createdTime,
+			});
+		}
 		// Seed OBS objects referenced by seed messages.
 		this.state.obsObjects.set("mock-image-1", {
 			data: PNG_1PX,
@@ -186,18 +328,20 @@ export class LegyMock {
 		});
 	}
 
+	/** @param {number} [port] @param {string} [host] @returns {Promise<LegyMock>} */
 	listen(port = 0, host = "127.0.0.1") {
 		return new Promise((resolve) => {
 			this.http.listen(port, host, () => {
 				const addr = this.http.address();
-				this.port = addr.port;
+				this.port = typeof addr === "object" && addr ? addr.port : port;
 				this.host = host;
-				this.baseUrl = `http://${host}:${addr.port}`;
+				this.baseUrl = `http://${host}:${this.port}`;
 				resolve(this);
 			});
 		});
 	}
 
+	/** @returns {Promise<void>} */
 	close() {
 		return new Promise((resolve) => {
 			this.http.closeAllConnections?.();
@@ -207,20 +351,24 @@ export class LegyMock {
 
 	// ---------- helpers ----------
 
+	/** @param {Record<string, any>} entry */
 	#log(entry) {
 		this.state.requestLog.push({ at: Date.now(), ...entry });
 		if (this.state.requestLog.length > 500) this.state.requestLog.shift();
 		if (this.options.log) console.log("[legy-mock-proxy]", JSON.stringify(entry));
 	}
 
+	/** @returns {string} */
 	#nextMessageId() {
 		return String(this.state.messageSeq++);
 	}
 
+	/** @param {string} mid @returns {MockChat | undefined} */
 	#chatOf(mid) {
 		return this.state.chats.find((c) => c.chatMid === mid);
 	}
 
+	/** @param {string} chatMid @returns {MockMessage[]} */
 	#messagesIn(chatMid) {
 		return this.state.messages
 			.filter((m) =>
@@ -231,6 +379,7 @@ export class LegyMock {
 			.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
 	}
 
+	/** @param {Omit<MockOperation, "revision" | "createdTime">} op @returns {MockOperation} */
 	#pushOperation(op) {
 		const revision = ++this.state.revision;
 		const operation = { revision, createdTime: Date.now(), ...op };
@@ -238,6 +387,7 @@ export class LegyMock {
 		return operation;
 	}
 
+	/** @param {MockMessage} message @param {number} opType @returns {MockMessage} */
 	#addMessage(message, opType) {
 		this.state.messages.push(message);
 		this.#pushOperation({
@@ -250,6 +400,9 @@ export class LegyMock {
 	}
 
 	/** Inject an incoming message (admin API / tests). */
+	/** @param {{ from?: string, to?: string, text?: string, contentType?: number,
+	 *   contentMetadata?: Record<string, string>, e2ee?: boolean }} input
+	 * @returns {MockMessage} */
 	injectMessage({ from, to, text, contentType = 0, contentMetadata = {}, e2ee = false }) {
 		const fromMid = from ?? this.state.friends[0].mid;
 		const toMid = to ?? SELF_MID;
@@ -276,6 +429,121 @@ export class LegyMock {
 		return this.#addMessage(message, 26); // RECEIVE_MESSAGE
 	}
 
+	// ---------- Square state helpers ----------
+
+	/** @param {string} mid @returns {MockSquareChat | undefined} */
+	#squareChatOf(mid) {
+		return this.state.squareChats.find((c) => c.squareChatMid === mid);
+	}
+
+	/** @param {string} mid @returns {MockSquare | undefined} */
+	#squareOf(mid) {
+		return this.state.squares.find((sq) => sq.mid === mid);
+	}
+
+	/** @param {string} mid @returns {MockSquareMember | undefined} */
+	#squareMemberOf(mid) {
+		return this.state.squareMembers.find((m) => m.squareMemberMid === mid);
+	}
+
+	/** @param {string} mid @returns {boolean} */
+	#isSelfSquareMember(mid) {
+		return this.#squareMemberOf(mid)?.userMid === SELF_MID;
+	}
+
+	/** @param {string} squareMid @returns {MockSquareMember | undefined} */
+	#selfSquareMember(squareMid) {
+		return this.state.squareMembers.find(
+			(m) => m.squareMid === squareMid && m.userMid === SELF_MID,
+		);
+	}
+
+	/** @param {string} chatMid @returns {MockMessage[]} */
+	#squareMessagesIn(chatMid) {
+		return this.state.squareMessages
+			.filter((m) => m.to === chatMid)
+			.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+	}
+
+	/** @param {string} chatMid @returns {number} */
+	#squareUnreadCount(chatMid) {
+		return this.#squareMessagesIn(chatMid).filter(
+			(m) => !this.#isSelfSquareMember(m.from) && !m.readBySelf,
+		).length;
+	}
+
+	/** @param {Omit<MockSquareEvent, "seq" | "createdTime"> & { createdTime?: number }} ev @returns {MockSquareEvent} */
+	#pushSquareEvent(ev) {
+		const seq = ++this.state.squareEventSeq;
+		const chat = this.#squareChatOf(ev.squareChatMid);
+		const event = {
+			seq,
+			createdTime: ev.createdTime ?? Date.now(),
+			squareMid: chat?.squareMid,
+			senderDisplayName:
+				ev.senderDisplayName ??
+				(ev.message ? this.#squareMemberOf(ev.message.from)?.displayName : undefined),
+			...ev,
+			// Snapshot so later react/unsend does not rewrite history events.
+			message: ev.message
+				? {
+						...ev.message,
+						contentMetadata: { ...(ev.message.contentMetadata ?? {}) },
+						reactions: (ev.message.reactions ?? []).map((r) => ({ ...r })),
+					}
+				: undefined,
+		};
+		this.state.squareEvents.push(event);
+		return event;
+	}
+
+	/** @param {MockMessage} message @param {number} eventType @returns {MockMessage} */
+	#addSquareMessage(message, eventType) {
+		this.state.squareMessages.push(message);
+		this.#pushSquareEvent({
+			type: eventType,
+			squareChatMid: message.to,
+			messageId: message.id,
+			message,
+		});
+		return message;
+	}
+
+	/** Inject an incoming square message (admin API / tests). */
+	/** @param {{ from?: string, to?: string, text?: string, contentType?: number,
+	 *   contentMetadata?: Record<string, string> }} [input]
+	 * @returns {MockMessage} */
+	injectSquareMessage({ from, to, text, contentType = 0, contentMetadata = {} } = {}) {
+		const chatMid = to ?? this.state.squareChats[0]?.squareChatMid;
+		const chat = this.#squareChatOf(chatMid);
+		if (!chat) throw new Error(`unknown squareChatMid: ${chatMid}`);
+		let fromMid = from;
+		if (!fromMid) {
+			fromMid = chat.memberMids.find((m) => !this.#isSelfSquareMember(m));
+		} else if (fromMid.startsWith("u")) {
+			// Accept a user mid and map it to that user's square member.
+			fromMid =
+				this.state.squareMembers.find(
+					(m) => m.squareMid === chat.squareMid && m.userMid === fromMid,
+				)?.squareMemberMid ?? fromMid;
+		}
+		const message = {
+			id: this.#nextMessageId(),
+			from: fromMid,
+			to: chatMid,
+			toType: 4, // SQUARE_CHAT
+			createdTime: Date.now(),
+			text,
+			contentType,
+			contentMetadata,
+			readCount: 0,
+			reactions: [],
+			readBySelf: false,
+		};
+		return this.#addSquareMessage(message, 0); // RECEIVE_MESSAGE
+	}
+
+	/** @param {string} fromMid @param {string} text @returns {Buffer[] | null} */
 	#encryptForSelf(fromMid, text) {
 		const friendKey = this.state.friendE2EEKeys.get(fromMid);
 		const selfKey = this.state.selfE2EEKeys[this.state.selfE2EEKeys.length - 1];
@@ -294,6 +562,7 @@ export class LegyMock {
 	// After a client registers its E2EE key (QR login) or receives the
 	// keychain (email login), drop one E2EE message into the first chat so
 	// display checks can see linejs decrypt it.
+	/** @param {number} receiverKeyId */
 	#seedE2EEMessage(receiverKeyId) {
 		if (this.state.e2eeSeededFor.has(receiverKeyId)) return;
 		this.state.e2eeSeededFor.add(receiverKeyId);
@@ -319,6 +588,7 @@ export class LegyMock {
 
 	// ---------- thrift struct encoders (NestedArray) ----------
 
+	/** @returns {NestedArray} */
 	#profileFields() {
 		const p = this.state.profile;
 		return [
@@ -335,6 +605,7 @@ export class LegyMock {
 		];
 	}
 
+	/** @param {MockFriend} f @returns {NestedArray} */
 	#contactFields(f) {
 		return [
 			[11, 1, f.mid],
@@ -349,6 +620,7 @@ export class LegyMock {
 		];
 	}
 
+	/** @param {MockMessage} m @returns {NestedArray} */
 	#messageFields(m) {
 		return [
 			[11, 1, m.from],
@@ -364,7 +636,9 @@ export class LegyMock {
 			[3, 19, 0],
 			[15, 20, [11, m.chunks]],
 			[11, 21, m.relatedMessageId],
+			[8, 22, m.messageRelationType],
 			[8, 23, m.readCount ?? 0],
+			[8, 24, m.relatedMessageServiceCode],
 			[
 				15,
 				27,
@@ -380,6 +654,7 @@ export class LegyMock {
 		];
 	}
 
+	/** @param {MockChat} c @returns {NestedArray} */
 	#chatFields(c) {
 		const extra =
 			c.type === 0
@@ -406,6 +681,7 @@ export class LegyMock {
 		];
 	}
 
+	/** @param {MockOperation} op @returns {NestedArray} */
 	#operationFields(op) {
 		return [
 			[10, 1, op.revision],
@@ -419,6 +695,284 @@ export class LegyMock {
 		];
 	}
 
+	// ---------- Square thrift encoders ----------
+	// Field ids from linejs packages/types thrift definitions.
+
+	/** @param {MockSquare} sq @returns {NestedArray} */
+	#squareFields(sq) {
+		return [
+			[11, 1, sq.mid],
+			[11, 2, sq.name],
+			[11, 3, sq.welcomeMessage],
+			[11, 5, sq.desc],
+			[2, 6, sq.searchable ?? true],
+			[8, 7, sq.type ?? 1], // SquareType.OPEN
+			[8, 8, sq.categoryId ?? 1],
+			[10, 10, sq.revision ?? 1],
+			[2, 11, true],
+			[8, 12, sq.state ?? 0], // SquareState.ALIVE
+			[15, 13, [8, []]],
+			[12, 14, [[8, 1, 0]]], // joinMethod.type = NONE
+			[8, 15, 1], // adultOnly = BooleanState.OFF
+			[15, 16, [11, []]],
+			[10, 17, sq.createdAt],
+			[2, 18, false],
+		];
+	}
+
+	/** @param {MockSquareMember} m @returns {NestedArray} */
+	#squareMemberFields(m) {
+		return [
+			[11, 1, m.squareMemberMid],
+			[11, 2, m.squareMid],
+			[11, 3, m.displayName],
+			[2, 5, m.ableToReceiveMessage ?? true],
+			[8, 7, m.membershipState ?? 2], // JOINED
+			[8, 8, m.role ?? 10], // MEMBER
+			[10, 9, m.revision ?? 1],
+			[12, 10, [[10, 1, 0], [2, 2, true]]], // preference
+			[10, 12, m.createdAt],
+			[15, 14, [11, []]],
+		];
+	}
+
+	/** @param {MockSquareChat} c @returns {NestedArray} */
+	#squareChatFields(c) {
+		return [
+			[11, 1, c.squareChatMid],
+			[11, 2, c.squareMid],
+			[8, 3, c.type ?? 1], // OPEN / SQUARE_DEFAULT
+			[11, 4, c.name],
+			[10, 6, c.squareChatRevision ?? 1],
+			[8, 7, c.maxMemberCount ?? 5000],
+			[8, 8, c.state ?? 0], // ALIVE
+			[
+				12,
+				10,
+				[
+					[2, 1, true],
+					[2, 2, true],
+					[2, 3, true],
+				],
+			], // messageVisibility
+			[8, 11, 2], // ableToSearchMessage = BooleanState.ON
+		];
+	}
+
+	/** @param {MockSquareChat} chat @returns {NestedArray} */
+	#squareChatMemberFields(chat) {
+		const self = this.#selfSquareMember(chat.squareMid);
+		return [
+			[11, 1, self?.squareMemberMid],
+			[11, 2, chat.squareChatMid],
+			[10, 3, 1],
+			[8, 4, 1], // SquareChatMembershipState.JOINED
+			[2, 5, true],
+			[2, 6, true],
+		];
+	}
+
+	/** @param {string} squareMid @returns {NestedArray} */
+	#squareAuthorityFields(squareMid) {
+		// Roles required per action; MEMBER (10) everywhere for the mock.
+		/** @type {NestedArray} */
+		const fields = [[11, 1, squareMid]];
+		for (const fid of [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15]) {
+			fields.push([8, fid, 10]);
+		}
+		fields.push([10, 11, 1]); // revision (out of order is fine: delta<0
+		// falls back to explicit fid in the compact writer)
+		return fields.sort((a, b) => a[1] - b[1]);
+	}
+
+	/** @param {MockSquare} sq @returns {NestedArray} */
+	#squareStatusFields(sq) {
+		return [
+			[8, 1, this.state.squareMembers.filter((m) => m.squareMid === sq.mid).length],
+			[8, 2, 0],
+			[8, 4, this.state.squareChats.filter((c) => c.squareMid === sq.mid).length],
+		];
+	}
+
+	/** @param {string} squareMid @returns {NestedArray} */
+	#noteStatusFields(squareMid) {
+		const chatMids = new Set(
+			this.state.squareChats.filter((c) => c.squareMid === squareMid).map((c) => c.squareChatMid),
+		);
+		const notes = this.state.notes.filter((n) => chatMids.has(n.chatMid));
+		return [
+			[8, 1, notes.length],
+			[10, 2, notes.length ? Math.max(...notes.map((n) => n.createdAt)) : undefined],
+		];
+	}
+
+	/** @param {MockMessage} m @param {number} [state] SquareMessageState @returns {NestedArray} */
+	#squareMessageFields(m, state = 1) {
+		return [
+			[12, 1, this.#messageFields(m)],
+			[8, 3, 5], // fromType = MIDType.SQUARE_MEMBER
+			[10, 4, 4], // squareMessageRevision
+			[8, 5, state], // SquareMessageState: 1 SENT, 4 UNSENT
+		];
+	}
+
+	/** @param {MockSquareChat} chat @returns {NestedArray} */
+	#squareChatStatusFields(chat) {
+		const msgs = this.#squareMessagesIn(chat.squareChatMid);
+		const last = msgs[msgs.length - 1];
+		return [
+			[12, 3, last ? this.#squareMessageFields(last) : undefined],
+			[11, 4, last ? this.#squareMemberOf(last.from)?.displayName : undefined],
+			[
+				12,
+				5,
+				[
+					[8, 1, chat.memberMids.length],
+					[8, 2, this.#squareUnreadCount(chat.squareChatMid)],
+					[11, 3, chat.markedAsReadMessageId],
+				],
+			],
+		];
+	}
+
+	/** @param {MockMessage} m @returns {NestedArray} */
+	#reactionStatusFields(m) {
+		const counts = {};
+		for (const r of m.reactions ?? []) {
+			counts[r.reactionType] = (counts[r.reactionType] ?? 0) + 1;
+		}
+		const mine = (m.reactions ?? []).find((r) => this.#isSelfSquareMember(r.fromUserMid));
+		const self = mine ? this.#squareMemberOf(mine.fromUserMid) : undefined;
+		return [
+			[8, 1, (m.reactions ?? []).length],
+			[13, 2, [8, 8, counts]],
+			[
+				12,
+				3,
+				mine
+					? [
+							[8, 1, mine.reactionType],
+							[12, 2, self ? this.#squareMemberFields(self) : undefined],
+							[10, 3, mine.atMillis],
+							[10, 4, mine.atMillis],
+						]
+					: undefined,
+			],
+		];
+	}
+
+	/** @param {MockSquareEvent} ev @returns {NestedArray} */
+	#squareEventFields(ev) {
+		const m = ev.message;
+		const squareMessage = m ? this.#squareMessageFields(m) : undefined;
+		let payload;
+		switch (ev.type) {
+			case 0: // RECEIVE_MESSAGE -> payload.receiveMessage (fid 1)
+				payload = [
+					[
+						12,
+						1,
+						[
+							[11, 1, ev.squareChatMid],
+							[12, 2, squareMessage],
+							[11, 3, ev.senderDisplayName],
+							[12, 4, m ? this.#reactionStatusFields(m) : undefined],
+							[11, 6, ev.squareMid],
+						],
+					],
+				];
+				break;
+			case 1: // SEND_MESSAGE -> payload.sendMessage (fid 2)
+				payload = [
+					[
+						12,
+						2,
+						[
+							[11, 1, ev.squareChatMid],
+							[12, 2, squareMessage],
+							[8, 3, ev.reqSeq ?? 0],
+							[11, 4, ev.senderDisplayName],
+							[12, 5, m ? this.#reactionStatusFields(m) : undefined],
+						],
+					],
+				];
+				break;
+			case 5: // NOTIFIED_DESTROY_MESSAGE -> fid 6
+				payload = [
+					[
+						12,
+						6,
+						[
+							[11, 1, ev.squareChatMid],
+							[11, 3, ev.messageId],
+						],
+					],
+				];
+				break;
+			case 6: // NOTIFIED_MARK_AS_READ -> fid 7
+				payload = [
+					[
+						12,
+						7,
+						[
+							[11, 1, ev.squareChatMid],
+							[11, 2, ev.sMemberMid],
+							[11, 4, ev.messageId],
+						],
+					],
+				];
+				break;
+			case 41: // MUTATE_MESSAGE -> fid 41 (react / edit reflection)
+				payload = [
+					[
+						12,
+						41,
+						[
+							[11, 1, ev.squareChatMid],
+							[12, 2, squareMessage],
+							[11, 4, ev.senderDisplayName],
+						],
+					],
+				];
+				break;
+			default:
+				payload = [];
+		}
+		return [
+			[10, 2, ev.createdTime],
+			[8, 3, ev.type],
+			[12, 4, payload],
+			[11, 5, ev.syncToken ?? `mock-sq-sync-${ev.seq}`],
+			[8, 6, 1], // eventStatus = NORMAL
+		];
+	}
+
+	/** @param {number} code SquareErrorCode @param {string} reason @returns {RpcResult} */
+	#squareException(code, reason) {
+		// SquareException { 1: errorCode, 3: reason }
+		return {
+			exception: [code, reason],
+			exceptionFields: [
+				[8, 1, code],
+				[11, 3, reason],
+			],
+		};
+	}
+
+	/** @param {number} code ChannelErrorCode @param {string} reason @returns {RpcResult} */
+	#channelException(code, reason) {
+		// ChannelException { 1: code, 2: reason, 3: parameterMap }
+		return {
+			exception: [code, reason],
+			exceptionFields: [
+				[8, 1, code],
+				[11, 2, reason],
+				[13, 3, [11, 11, {}]],
+			],
+		};
+	}
+
+	/** @param {E2EEKeyEntry} k @returns {NestedArray} */
 	#e2eePublicKeyFields(k) {
 		return [
 			[8, 1, 1],
@@ -428,6 +982,7 @@ export class LegyMock {
 		];
 	}
 
+	/** @param {number} code @param {string} reason @returns {NestedArray} */
 	#exceptionFields(code, reason) {
 		// TalkException { 1: code (ErrorCode), 2: reason, 3: parameterMap }
 		return [
@@ -441,6 +996,7 @@ export class LegyMock {
 	// Returns { fields } for success (result struct NestedArray) or
 	// { exception: [code, reason] }.
 
+	/** @param {string} path @param {string} name @param {ThriftStruct} args @param {string} [authToken] @returns {RpcResult} */
 	#rpc(path, name, args, authToken) {
 		const S = this.state;
 		const arg1 = args?.[1] ?? {};
@@ -459,7 +1015,7 @@ export class LegyMock {
 			}
 			case "createQrCodeForSecure": {
 				const sessionId = arg1[1];
-				const session = S.sessions.get(sessionId) ?? {};
+				const session = S.sessions.get(sessionId) ?? { pinCode: "", nonce: "mock-nonce" };
 				return {
 					fields: [
 						[
@@ -579,15 +1135,31 @@ export class LegyMock {
 
 		// Everything below needs a valid mock auth token.
 		if (!authToken || !S.tokens.has(authToken)) {
+			if (path === "/SQ1") {
+				return this.#squareException(401, "mock: AUTHENTICATION_FAILURE (unknown token)");
+			}
+			if (path === "/CH4") {
+				return this.#channelException(3, "mock: AUTHENTICATIONI_FAILED (unknown token)");
+			}
 			return { exception: [1, "mock: AUTHENTICATION_FAILED (unknown token)"] };
 		}
 		if (S.forceRefreshArmed && S.tokens.get(authToken).kind === "v3" && path === "/S4") {
 			S.forceRefreshArmed = false;
 			return { exception: [119, "MUST_REFRESH_V3_TOKEN"] };
 		}
+		// Square sendMessage/unsendMessage share names with Talk, so the
+		// path decides; uniquely-named Square/Channel methods also route
+		// here if a client sends them elsewhere.
+		if (path === "/SQ1" || SQUARE_METHODS.has(name)) {
+			return this.#squareRpc(path, name, args, arg1);
+		}
+		if (path === "/CH4" || CHANNEL_METHODS.has(name)) {
+			return this.#channelRpc(path, name, args, arg1);
+		}
 		return this.#talkRpc(path, name, args, arg1);
 	}
 
+	/** @param {string} name @param {ThriftStruct} req @returns {RpcResult} */
 	#emailLogin(name, req) {
 		const S = this.state;
 		// req: 1 loginType, 2 identityProvider, 3 keynm, 4 encryptedMessage,
@@ -700,6 +1272,7 @@ export class LegyMock {
 		};
 	}
 
+	/** @param {string} path @param {string} name @param {ThriftStruct} args @param {any} arg1 @returns {RpcResult} */
 	#talkRpc(path, name, args, arg1) {
 		const S = this.state;
 		switch (name) {
@@ -847,6 +1420,8 @@ export class LegyMock {
 					contentMetadata: m[18] ?? {},
 					chunks: m[20],
 					relatedMessageId: m[21],
+					messageRelationType: m[22],
+					relatedMessageServiceCode: m[24],
 					hasContent: m[14] ?? false,
 					readCount: 0,
 					reactions: [],
@@ -1031,8 +1606,417 @@ export class LegyMock {
 		}
 	}
 
+	// ---------- Square RPC (/SQ1) ----------
+	// Request structs arrive as arg1 (args[1] = the `request` field).
+	// Sync tokens are mock-shaped: "mock-sq-sync-<eventSeq>" for
+	// fetchMyEvents / FORWARD chat events, "mock-sq-before-<messageId>"
+	// as the BACKWARD history cursor fetchSquareChatEvents walks with.
+
+	/** @template T @param {T[]} items @param {string} [continuationToken] @param {number} [limit] @returns {{ slice: T[], continuationToken: string | undefined }} */
+	#page(items, continuationToken, limit) {
+		const offset = Math.max(0, Number(String(continuationToken ?? "").replace("mock-cont-", "")) || 0);
+		const size = Math.min(1000, Math.max(1, limit ?? 100));
+		const slice = items.slice(offset, offset + size);
+		return {
+			slice,
+			continuationToken:
+				offset + size < items.length ? `mock-cont-${offset + size}` : undefined,
+		};
+	}
+
+	/** @param {string} [token] @returns {number | null} */
+	#parseSyncSeq(token) {
+		const m = /^mock-sq-(?:sync|cont)-(\d+)$/.exec(String(token ?? ""));
+		return m ? Number(m[1]) : null;
+	}
+
+	/** @param {number} cursorSeq @param {number} [limit] @param {string} [chatMid] @returns {{ events: MockSquareEvent[], syncToken: string, continuationToken: string | undefined }} */
+	#eventsAfter(cursorSeq, limit, chatMid) {
+		const size = Math.min(1000, Math.max(1, limit ?? 100));
+		const all = this.state.squareEvents.filter(
+			(ev) => ev.seq > cursorSeq && (!chatMid || ev.squareChatMid === chatMid),
+		);
+		const events = all.slice(0, size);
+		const lastSeq = events.length ? events[events.length - 1].seq : cursorSeq;
+		return {
+			events,
+			syncToken: `mock-sq-sync-${lastSeq}`,
+			continuationToken: all.length > size ? `mock-sq-cont-${lastSeq}` : undefined,
+		};
+	}
+
+	/** @param {{ events: MockSquareEvent[], syncToken: string, continuationToken: string | undefined }} result @returns {NestedArray} */
+	#fetchEventsFields({ events, syncToken, continuationToken }) {
+		return [
+			[
+				12,
+				0,
+				[
+					[12, 1, [[10, 1, 1], [10, 2, 3600000]]], // subscription
+					[15, 2, [12, events.map((ev) => this.#squareEventFields(ev))]],
+					[11, 3, syncToken],
+					[11, 4, continuationToken],
+				],
+			],
+		];
+	}
+
+	/** @param {string} path @param {string} name @param {ThriftStruct} args @param {any} arg1 @returns {RpcResult} */
+	#squareRpc(path, name, args, arg1) {
+		const S = this.state;
+		const req = arg1 ?? {};
+		switch (name) {
+			case "getJoinedSquares": {
+				const { slice, continuationToken } = this.#page(S.squares, req[2], req[3]);
+				const members = {};
+				const authorities = {};
+				const statuses = {};
+				const noteStatuses = {};
+				for (const sq of slice) {
+					const self = this.#selfSquareMember(sq.mid);
+					if (self) members[sq.mid] = this.#squareMemberFields(self);
+					authorities[sq.mid] = this.#squareAuthorityFields(sq.mid);
+					statuses[sq.mid] = this.#squareStatusFields(sq);
+					noteStatuses[sq.mid] = this.#noteStatusFields(sq.mid);
+				}
+				return {
+					fields: [
+						[
+							12,
+							0,
+							[
+								[15, 1, [12, slice.map((sq) => this.#squareFields(sq))]],
+								[13, 2, [11, 12, members]],
+								[13, 3, [11, 12, authorities]],
+								[13, 4, [11, 12, statuses]],
+								[11, 5, continuationToken],
+								[13, 6, [11, 12, noteStatuses]],
+							],
+						],
+					],
+				};
+			}
+			case "getJoinedSquareChats": {
+				const { slice, continuationToken } = this.#page(S.squareChats, req[2], req[3]);
+				const chatMembers = {};
+				const statuses = {};
+				for (const chat of slice) {
+					chatMembers[chat.squareChatMid] = this.#squareChatMemberFields(chat);
+					statuses[chat.squareChatMid] = this.#squareChatStatusFields(chat);
+				}
+				return {
+					fields: [
+						[
+							12,
+							0,
+							[
+								[15, 1, [12, slice.map((c) => this.#squareChatFields(c))]],
+								[13, 2, [11, 12, chatMembers]],
+								[13, 3, [11, 12, statuses]],
+								[11, 4, continuationToken],
+							],
+						],
+					],
+				};
+			}
+			case "getSquareChatMembers": {
+				const chat = this.#squareChatOf(req[1]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				const members = chat.memberMids
+					.map((mid) => this.#squareMemberOf(mid))
+					.filter(Boolean);
+				const { slice, continuationToken } = this.#page(members, req[2], req[3]);
+				const contentsAttributes = {};
+				for (const m of slice) contentsAttributes[m.squareMemberMid] = 1; // NONE
+				return {
+					fields: [
+						[
+							12,
+							0,
+							[
+								[15, 1, [12, slice.map((m) => this.#squareMemberFields(m))]],
+								[11, 2, continuationToken],
+								[13, 3, [11, 8, contentsAttributes]],
+							],
+						],
+					],
+				};
+			}
+			case "getSquare": {
+				const sq = this.#squareOf(req[1]);
+				if (!sq) return this.#squareException(404, "mock: square not found");
+				const self = this.#selfSquareMember(sq.mid);
+				return {
+					fields: [
+						[
+							12,
+							0,
+							[
+								[12, 1, this.#squareFields(sq)],
+								[12, 2, self ? this.#squareMemberFields(self) : undefined],
+								[12, 3, this.#squareAuthorityFields(sq.mid)],
+								[12, 4, this.#squareStatusFields(sq)],
+								[12, 6, this.#noteStatusFields(sq.mid)],
+							],
+						],
+					],
+				};
+			}
+			case "getSquareChat": {
+				const chat = this.#squareChatOf(req[1]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				return {
+					fields: [
+						[
+							12,
+							0,
+							[
+								[12, 1, this.#squareChatFields(chat)],
+								[12, 2, this.#squareChatMemberFields(chat)],
+								[12, 3, this.#squareChatStatusFields(chat)],
+							],
+						],
+					],
+				};
+			}
+			case "getSquareMember": {
+				const member = this.#squareMemberOf(req[1]);
+				if (!member) return this.#squareException(404, "mock: square member not found");
+				return {
+					fields: [
+						[
+							12,
+							0,
+							[
+								[12, 1, this.#squareMemberFields(member)],
+								[12, 2, [[8, 1, 1], [10, 2, 1]]], // relation NONE
+								[8, 4, 1], // contentsAttribute NONE
+							],
+						],
+					],
+				};
+			}
+			case "fetchSquareChatEvents": {
+				const chat = this.#squareChatOf(req[2]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				const limit = Math.min(1000, Math.max(1, req[4] ?? 100));
+				const direction = req[5] ?? 1; // 1 FORWARD, 2 BACKWARD
+				if (direction === 2) {
+					// History walk: current messages only, so unsent messages
+					// do not resurrect and reactions/read state are current.
+					const before = /^mock-sq-before-(\d+)$/.exec(String(req[3] ?? ""));
+					let msgs = this.#squareMessagesIn(chat.squareChatMid);
+					if (before) msgs = msgs.filter((m) => BigInt(m.id) < BigInt(before[1]));
+					const page = msgs.slice(-limit);
+					const events = page.map((m) => ({
+						seq: 0,
+						createdTime: m.createdTime,
+						type: this.#isSelfSquareMember(m.from) ? 1 : 0,
+						squareChatMid: chat.squareChatMid,
+						squareMid: chat.squareMid,
+						messageId: m.id,
+						message: m,
+						senderDisplayName: this.#squareMemberOf(m.from)?.displayName,
+						syncToken: `mock-sq-before-${m.id}`,
+					}));
+					return {
+						fields: this.#fetchEventsFields({
+							events,
+							syncToken: page.length
+								? `mock-sq-before-${page[0].id}`
+								: (req[3] ?? "mock-sq-before-0"),
+							continuationToken: undefined,
+						}),
+					};
+				}
+				const cursorToken = req[7] ?? req[3];
+				const cursor = cursorToken ? this.#parseSyncSeq(cursorToken) : 0;
+				if (cursor === null) {
+					return this.#squareException(400, "mock: unknown syncToken");
+				}
+				return {
+					fields: this.#fetchEventsFields(
+						this.#eventsAfter(cursor, limit, chat.squareChatMid),
+					),
+				};
+			}
+			case "fetchMyEvents": {
+				const cursorToken = req[4] ?? req[2];
+				if (!cursorToken) {
+					// Baseline: no backlog replay; polling starts from now.
+					return {
+						fields: this.#fetchEventsFields({
+							events: [],
+							syncToken: `mock-sq-sync-${S.squareEventSeq}`,
+							continuationToken: undefined,
+						}),
+					};
+				}
+				const cursor = this.#parseSyncSeq(cursorToken);
+				if (cursor === null) {
+					return this.#squareException(400, "mock: unknown syncToken");
+				}
+				return { fields: this.#fetchEventsFields(this.#eventsAfter(cursor, req[3])) };
+			}
+			case "sendMessage": {
+				const chat = this.#squareChatOf(req[2]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				const inner = req[3]?.[1] ?? {};
+				const self = this.#selfSquareMember(chat.squareMid);
+				const message = {
+					id: this.#nextMessageId(),
+					from: self?.squareMemberMid ?? SELF_MID,
+					to: chat.squareChatMid,
+					toType: 4, // SQUARE_CHAT
+					createdTime: Date.now(),
+					text: inner[10],
+					contentType: inner[15] ?? 0,
+					contentMetadata: inner[18] ?? {},
+					relatedMessageId: inner[21],
+					messageRelationType: inner[22],
+					relatedMessageServiceCode: inner[24],
+					hasContent: inner[14] ?? false,
+					readCount: 0,
+					reactions: [],
+					readBySelf: true,
+				};
+				this.#addSquareMessage(message, 1); // SEND_MESSAGE
+				return {
+					fields: [[12, 0, [[12, 1, this.#squareMessageFields(message)]]]],
+				};
+			}
+			case "markAsRead": {
+				const chat = this.#squareChatOf(req[2]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				const messageId = String(req[4] ?? "0");
+				for (const m of this.#squareMessagesIn(chat.squareChatMid)) {
+					if (BigInt(m.id) <= BigInt(messageId)) m.readBySelf = true;
+				}
+				chat.markedAsReadMessageId = messageId;
+				this.#pushSquareEvent({
+					type: 6, // NOTIFIED_MARK_AS_READ
+					squareChatMid: chat.squareChatMid,
+					messageId,
+					sMemberMid: this.#selfSquareMember(chat.squareMid)?.squareMemberMid,
+				});
+				return { fields: [[12, 0, []]] }; // empty MarkAsReadResponse
+			}
+			case "reactToMessage": {
+				const chat = this.#squareChatOf(req[2]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				const messageId = String(req[3]);
+				const reactionType = req[4] ?? 2;
+				const m = S.squareMessages.find(
+					(x) => x.id === messageId && x.to === chat.squareChatMid,
+				);
+				if (!m) return this.#squareException(404, "mock: message not found");
+				const self = this.#selfSquareMember(chat.squareMid);
+				m.reactions = (m.reactions ?? []).filter(
+					(r) => r.fromUserMid !== self?.squareMemberMid,
+				);
+				const now = Date.now();
+				if (reactionType !== 1) {
+					// 1 = UNDO
+					m.reactions.push({
+						fromUserMid: self?.squareMemberMid ?? SELF_MID,
+						atMillis: now,
+						reactionType,
+					});
+				}
+				this.#pushSquareEvent({
+					type: 41, // MUTATE_MESSAGE with the updated reactions
+					squareChatMid: chat.squareChatMid,
+					messageId,
+					message: m,
+				});
+				return {
+					fields: [
+						[
+							12,
+							0,
+							[
+								[
+									12,
+									1,
+									[
+										[8, 1, reactionType],
+										[12, 2, self ? this.#squareMemberFields(self) : undefined],
+										[10, 3, now],
+										[10, 4, now],
+									],
+								],
+								[12, 2, this.#reactionStatusFields(m)],
+							],
+						],
+					],
+				};
+			}
+			case "unsendMessage":
+			case "destroyMessage": {
+				const chat = this.#squareChatOf(req[2]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				const messageId = String(name === "unsendMessage" ? req[3] : req[4]);
+				const idx = S.squareMessages.findIndex(
+					(x) => x.id === messageId && x.to === chat.squareChatMid,
+				);
+				if (idx === -1) return this.#squareException(404, "mock: message not found");
+				if (name === "unsendMessage" && !this.#isSelfSquareMember(S.squareMessages[idx].from)) {
+					return this.#squareException(403, "mock: can only unsend own message");
+				}
+				const [removed] = S.squareMessages.splice(idx, 1);
+				this.#pushSquareEvent({
+					type: 5, // NOTIFIED_DESTROY_MESSAGE
+					squareChatMid: chat.squareChatMid,
+					messageId: removed.id,
+				});
+				if (name === "destroyMessage") return { fields: [[12, 0, []]] };
+				return {
+					fields: [
+						[
+							12,
+							0,
+							[[12, 1, this.#squareMessageFields({ ...removed, text: undefined }, 4)]],
+						],
+					],
+				};
+			}
+			default:
+				return this.#squareException(501, `mock: NOT_IMPLEMENTED ${name} (${path})`);
+		}
+	}
+
+	// ---------- Channel RPC (/CH4): note channel tokens ----------
+
+	/** @param {string} path @param {string} name @param {ThriftStruct} args @param {any} arg1 @returns {RpcResult} */
+	#channelRpc(path, name, args, arg1) {
+		if (name === "issueChannelToken" || name === "approveChannelAndIssueChannelToken") {
+			// issueChannelToken_args { 1: channelId } at the top level.
+			const channelId = String(typeof arg1 === "string" ? arg1 : (arg1?.[1] ?? ""));
+			if (!channelId) return this.#channelException(0, "mock: channelId required");
+			const token = `mock-channel-token-${channelId}`;
+			this.state.channelTokens.add(token);
+			return {
+				fields: [
+					[
+						12,
+						0,
+						[
+							[11, 1, token],
+							[11, 2, `mock-channel-obs-token-${channelId}`],
+							[10, 3, Date.now() + 3600000],
+							[11, 4, `mock-channel-refresh-token-${channelId}`],
+							[11, 5, token],
+						],
+					],
+				],
+			};
+		}
+		return this.#channelException(7, `mock: NOT_AVAILABLE_API ${name} (${path})`);
+	}
+
 	// ---------- HTTP layer ----------
 
+	/** @param {import("node:http").IncomingMessage} req @param {import("node:http").ServerResponse} res @returns {Promise<void>} */
 	async #handle(req, res) {
 		const url = new URL(req.url, "http://mock.invalid");
 		// linejs OBS builds https://obs.line-apps.com//r/... (double slash).
@@ -1049,6 +2033,12 @@ export class LegyMock {
 		// Admin API (mock-only, JSON). Still no CORS headers.
 		if (path.startsWith("/__mock__/")) {
 			return this.#admin(req, path, body, sendJson);
+		}
+
+		// Note REST JSON mock (subpaths only; the bare /sn and
+		// /ext/note/nt error pages below are unchanged).
+		if (path.startsWith("/sn/api/") || path.startsWith("/ext/note/nt/api/")) {
+			return this.#noteApi(req, url, path, body, sendJson);
 		}
 
 		// Measured error pages.
@@ -1068,7 +2058,7 @@ export class LegyMock {
 			}
 			if (path === "/LF1") return this.#lf1(req, sendJson);
 			if (path === "/Q") return sendJson(200, { result: { verifier: "mock-q-verifier" } });
-			if (path.startsWith("/stickers/") || path.startsWith("/mock/")) {
+			if (path.startsWith("/stickers/") || path.startsWith("/stickershop/") || path.startsWith("/mock/")) {
 				return send(200, PNG_1PX, { "content-type": "image/png" });
 			}
 			if (path.startsWith("/obs/") || path.startsWith("/r/")) {
@@ -1097,6 +2087,7 @@ export class LegyMock {
 		return send(405, "");
 	}
 
+	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send @param {string} [authTokenOverride] */
 	#thriftRpc(req, path, body, send, authTokenOverride) {
 		let parsed;
 		try {
@@ -1104,21 +2095,23 @@ export class LegyMock {
 		} catch {
 			return send(400, "");
 		}
-		const authToken = authTokenOverride ?? req.headers["x-line-access"];
+		const authToken = authTokenOverride ?? headerValue(req.headers["x-line-access"]);
 		const result = this.#rpc(path, parsed.name, parsed.data, authToken);
 		this.#log({ rpc: parsed.name, path, exception: result.exception?.[1] });
+		/** @type {NestedArray} */
 		const fields = result.exception
-			? [[12, 1, this.#exceptionFields(result.exception[0], result.exception[1])]]
+			? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
 			: result.fields;
 		return send(200, writeMessage(fields, parsed.name, parsed.protocol), {
 			"content-type": "application/x-thrift",
 		});
 	}
 
+	/** @param {import("node:http").IncomingMessage} req @param {Buffer} body @param {SendFn} send */
 	#enc(req, body, send) {
 		const decrypted = decryptLegyRequest({
 			privateKeyPem: this.legyKeys.privateKeyPem,
-			xLcs: req.headers["x-lcs"],
+			xLcs: headerValue(req.headers["x-lcs"]),
 			body,
 		});
 		if (!decrypted) {
@@ -1136,8 +2129,9 @@ export class LegyMock {
 		}
 		const result = this.#rpc(innerPath, parsed.name, parsed.data, decrypted.accessToken);
 		this.#log({ enc: innerPath, rpc: parsed.name, exception: result.exception?.[1] });
+		/** @type {NestedArray} */
 		const fields = result.exception
-			? [[12, 1, this.#exceptionFields(result.exception[0], result.exception[1])]]
+			? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
 			: result.fields;
 		const responseBody = writeMessage(fields, parsed.name, parsed.protocol);
 		return send(
@@ -1147,8 +2141,9 @@ export class LegyMock {
 		);
 	}
 
+	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send */
 	#compactMessage(req, path, body, send) {
-		const authToken = req.headers["x-line-access"];
+		const authToken = headerValue(req.headers["x-line-access"]);
 		if (!authToken || !this.state.tokens.has(authToken)) return send(401, "");
 		try {
 			let off = 0;
@@ -1229,8 +2224,9 @@ export class LegyMock {
 		}
 	}
 
+	/** @param {import("node:http").IncomingMessage} req @param {SendJsonFn} sendJson */
 	#lf1(req, sendJson) {
-		const verifier = req.headers["x-line-access"];
+		const verifier = headerValue(req.headers["x-line-access"]);
 		const entry = this.state.verifiers.get(verifier);
 		if (!entry?.e2eePublicKey) {
 			return sendJson(404, { result: null });
@@ -1271,15 +2267,16 @@ export class LegyMock {
 		});
 	}
 
+	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send */
 	#obsUpload(req, path, body, send) {
 		let params = {};
 		try {
-			params = JSON.parse(Buffer.from(req.headers["x-obs-params"] ?? "", "base64").toString());
+			params = JSON.parse(Buffer.from(headerValue(req.headers["x-obs-params"]) ?? "", "base64").toString());
 		} catch {}
 		const oid = `mock-obs-${++this.state.obsSeq}`;
 		this.state.obsObjects.set(oid, {
 			data: body,
-			contentType: req.headers["content-type"] ?? "application/octet-stream",
+			contentType: headerValue(req.headers["content-type"]) ?? "application/octet-stream",
 			params,
 		});
 		const hash = createHash("sha256").update(body).digest("hex");
@@ -1287,6 +2284,7 @@ export class LegyMock {
 		return send(200, "", { "x-obs-oid": oid, "x-obs-hash": hash });
 	}
 
+	/** @param {string} path @param {SendFn} send @param {SendJsonFn} sendJson */
 	#obsDownload(path, send, sendJson) {
 		// /r/talk/m/<messageId>[/preview|/object_info.obs]
 		// /obs/<...>/<oid> and /r/<...>/<oid>
@@ -1313,6 +2311,171 @@ export class LegyMock {
 		return send(200, obj.data, { "content-type": obj.contentType });
 	}
 
+	// ---------- Note REST JSON mock ----------
+	// Contract shared with linejs-app, NOT verified against the real
+	// server: group note under /ext/note/nt/api/v57/, square note under
+	// /sn/api/v57/. GET /sn and GET /ext/note/nt themselves keep the
+	// measured error pages (handled in #handle before this routing).
+	// Auth: X-Line-ChannelToken: mock-channel-token-<channelId>
+	// (NOTE=1655599932 / SQUARE_NOTE=1657618623, issued via /CH4
+	// issueChannelToken). Envelope: { code, message, result }.
+
+	/** @param {MockNote} note @returns {NoteDto} */
+	#noteDto(note) {
+		return {
+			postId: note.postId,
+			chatMid: note.chatMid,
+			title: note.title,
+			body: note.body,
+			authorMid: note.authorMid,
+			authorName: note.authorName,
+			createdAt: note.createdAt,
+			updatedAt: note.updatedAt,
+			likeCount: note.likedBy.length,
+			likedByMe: note.likedBy.includes(SELF_MID),
+			commentCount: note.comments.length,
+		};
+	}
+
+	/** @param {MockNoteComment} comment @returns {NoteCommentDto} */
+	#noteCommentDto(comment) {
+		return {
+			commentId: comment.commentId,
+			postId: comment.postId,
+			authorMid: comment.authorMid,
+			authorName: comment.authorName,
+			text: comment.text,
+			createdAt: comment.createdAt,
+		};
+	}
+
+	/** @param {string} chatMid @returns {{ authorMid: string, authorName: string }} */
+	#noteAuthorFor(chatMid) {
+		const chat = this.#squareChatOf(chatMid);
+		if (chat) {
+			const self = this.#selfSquareMember(chat.squareMid);
+			return {
+				authorMid: self?.squareMemberMid ?? SELF_MID,
+				authorName: self?.displayName ?? this.state.profile.displayName,
+			};
+		}
+		return { authorMid: SELF_MID, authorName: this.state.profile.displayName };
+	}
+
+	/** @param {import("node:http").IncomingMessage} req @param {URL} url @param {string} path @param {Buffer} body @param {SendJsonFn} sendJson */
+	#noteApi(req, url, path, body, sendJson) {
+		const prefix = path.startsWith("/sn/api/") ? "/sn" : "/ext/note/nt";
+		const endpoint = path.slice(prefix.length); // /api/v57/...
+		const token = req.headers["x-line-channeltoken"];
+		if (!token || !String(token).startsWith("mock-channel-token-")) {
+			return sendJson(401, { code: 401, message: "unauthorized", result: null });
+		}
+		const ok = (result) => sendJson(200, { code: 0, message: "ok", result });
+		const fail = (status, message) => sendJson(status, { code: status, message, result: null });
+		const S = this.state;
+		const findNote = (postId) => S.notes.find((n) => n.postId === postId);
+		let input = {};
+		if (req.method === "POST") {
+			try {
+				input = JSON.parse(body.toString() || "{}");
+			} catch {
+				return fail(400, "invalid JSON body");
+			}
+		}
+		const postId = input.postId ?? url.searchParams.get("postId");
+
+		switch (`${req.method} ${endpoint}`) {
+			case "GET /api/v57/post/list.json": {
+				const chatMid = url.searchParams.get("chatMid");
+				if (!chatMid) return fail(400, "chatMid required");
+				const posts = S.notes
+					.filter((n) => n.chatMid === chatMid)
+					.sort((a, b) => b.createdAt - a.createdAt)
+					.map((n) => this.#noteDto(n));
+				return ok({ posts });
+			}
+			case "GET /api/v57/post/get.json": {
+				const note = findNote(postId);
+				if (!note) return fail(404, "post not found");
+				return ok({ post: this.#noteDto(note) });
+			}
+			case "POST /api/v57/post/create.json": {
+				const { chatMid, title, body: noteBody } = input;
+				if (!chatMid) return fail(400, "chatMid required");
+				const known =
+					this.#chatOf(chatMid) || this.#squareChatOf(chatMid);
+				if (!known) return fail(404, "chat not found");
+				const now = Date.now();
+				const note = {
+					postId: `mock-note-${++S.noteSeq}`,
+					chatMid,
+					title: title ?? "",
+					body: noteBody ?? "",
+					...this.#noteAuthorFor(chatMid),
+					createdAt: now,
+					updatedAt: now,
+					likedBy: [],
+					comments: [],
+				};
+				S.notes.push(note);
+				return ok({ post: this.#noteDto(note) });
+			}
+			case "POST /api/v57/post/update.json": {
+				const note = findNote(postId);
+				if (!note) return fail(404, "post not found");
+				if (input.title !== undefined) note.title = input.title;
+				if (input.body !== undefined) note.body = input.body;
+				note.updatedAt = Date.now();
+				return ok({ post: this.#noteDto(note) });
+			}
+			case "POST /api/v57/post/delete.json": {
+				const idx = S.notes.findIndex((n) => n.postId === postId);
+				if (idx === -1) return fail(404, "post not found");
+				const [removed] = S.notes.splice(idx, 1);
+				return ok({ post: this.#noteDto(removed), deleted: true });
+			}
+			case "GET /api/v57/post/comment/getList.json": {
+				const note = findNote(postId);
+				if (!note) return fail(404, "post not found");
+				const comments = [...note.comments]
+					.sort((a, b) => a.createdAt - b.createdAt)
+					.map((c) => this.#noteCommentDto(c));
+				return ok({ comments });
+			}
+			case "POST /api/v57/post/comment/create.json": {
+				const note = findNote(postId);
+				if (!note) return fail(404, "post not found");
+				const comment = {
+					commentId: `mock-note-comment-${++S.noteCommentSeq}`,
+					postId: note.postId,
+					...this.#noteAuthorFor(note.chatMid),
+					text: input.text ?? "",
+					createdAt: Date.now(),
+				};
+				note.comments.push(comment);
+				return ok({ comment: this.#noteCommentDto(comment), post: this.#noteDto(note) });
+			}
+			case "POST /api/v57/post/like/create.json": {
+				const note = findNote(postId);
+				if (!note) return fail(404, "post not found");
+				if (!note.likedBy.includes(SELF_MID)) note.likedBy.push(SELF_MID);
+				return ok({ post: this.#noteDto(note) });
+			}
+			case "POST /api/v57/post/like/cancel.json": {
+				const note = findNote(postId);
+				if (!note) return fail(404, "post not found");
+				note.likedBy = note.likedBy.filter((mid) => mid !== SELF_MID);
+				return ok({ post: this.#noteDto(note) });
+			}
+			default:
+				if (endpoint.startsWith("/api/v57/post/")) {
+					return fail(404, `unknown note endpoint: ${req.method} ${endpoint}`);
+				}
+				return fail(404, "not found");
+		}
+	}
+
+	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendJsonFn} sendJson */
 	#admin(req, path, body, sendJson) {
 		const S = this.state;
 		if (req.method === "GET" && path === "/__mock__/health") {
@@ -1326,6 +2489,16 @@ export class LegyMock {
 				profile: S.profile,
 				friends: S.friends,
 				chats: S.chats,
+				squares: S.squares,
+				squareChats: S.squareChats,
+				squareMembers: S.squareMembers,
+				squareMessages: S.squareMessages,
+				squareEventSeq: S.squareEventSeq,
+				notes: S.notes.map((n) => ({
+					...this.#noteDto(n),
+					likedBy: n.likedBy,
+					comments: n.comments.map((c) => this.#noteCommentDto(c)),
+				})),
 				messages: S.messages.map((m) => ({
 					...m,
 					chunks: m.chunks ? m.chunks.map((c) => Buffer.from(c).toString("base64")) : undefined,
@@ -1351,6 +2524,20 @@ export class LegyMock {
 				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
 			}
 		}
+		if (req.method === "POST" && path === "/__mock__/inject-square-message") {
+			try {
+				const input = JSON.parse(body.toString() || "{}");
+				const message = this.injectSquareMessage(input);
+				return sendJson(200, {
+					ok: true,
+					messageId: message.id,
+					squareChatMid: message.to,
+					squareEventSeq: S.squareEventSeq,
+				});
+			} catch (err) {
+				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
+			}
+		}
 		if (req.method === "POST" && path === "/__mock__/force-refresh") {
 			S.forceRefreshArmed = true;
 			return sendJson(200, { ok: true });
@@ -1359,6 +2546,7 @@ export class LegyMock {
 	}
 }
 
+/** @param {import("node:http").IncomingMessage} req @returns {Promise<Buffer>} */
 function readBody(req) {
 	return new Promise((resolve, reject) => {
 		const chunks = [];
@@ -1371,6 +2559,8 @@ function readBody(req) {
 // Keychain encryption matching linejs decryptKeyChainEntries:
 // shared = X25519(ephemeralPriv, clientPub); key = SHA256(shared||"Key");
 // iv = xorHalves(SHA256(shared||"IV")); AES-256-CBC, no padding (zero-pad).
+/** @param {Buffer} ephemeralPrivateKey @param {Buffer} clientPublicKey
+ * @param {Buffer} keychain @returns {Buffer} */
 function encryptKeychain(ephemeralPrivateKey, clientPublicKey, keychain) {
 	const priv = createPrivateKey({
 		key: Buffer.concat([Buffer.from("302e020100300506032b656e04220420", "hex"), ephemeralPrivateKey]),
@@ -1394,6 +2584,7 @@ function encryptKeychain(ephemeralPrivateKey, clientPublicKey, keychain) {
 	return Buffer.concat([cipher.update(padded), cipher.final()]);
 }
 
+/** @param {MockOptions} [options] @returns {LegyMock} */
 export function createLegyMock(options) {
 	return new LegyMock(options);
 }

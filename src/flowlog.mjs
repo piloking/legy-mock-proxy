@@ -12,6 +12,9 @@ const SENSITIVE_HEADERS = new Set([
 	"x-hmac",
 ]);
 
+/** @typedef {Record<string, any>} FlowEntry */
+/** @param {Record<string, any>} [headers] @param {{ unmask?: boolean }} [options]
+ * @returns {Record<string, any>} */
 export function maskHeaders(headers, { unmask = false } = {}) {
 	const out = {};
 	for (const [k, v] of Object.entries(headers ?? {})) {
@@ -21,6 +24,21 @@ export function maskHeaders(headers, { unmask = false } = {}) {
 }
 
 export class FlowLog {
+	/** @type {FlowEntry[]} */
+	flows;
+	/** @type {string | undefined} */
+	capturePath;
+	/** @type {boolean} */
+	captureBodies;
+	/** @type {boolean} */
+	unmask;
+	/** @type {number} */
+	maxFlows;
+	/** @type {number} */
+	seq;
+
+	/** @param {{ capturePath?: string, captureBodies?: boolean,
+	 *   unmask?: boolean, maxFlows?: number }} [options] */
 	constructor({ capturePath, captureBodies = false, unmask = false, maxFlows = 1000 } = {}) {
 		this.flows = [];
 		this.capturePath = capturePath;
@@ -30,7 +48,9 @@ export class FlowLog {
 		this.seq = 0;
 	}
 
+	/** @param {FlowEntry} flow @returns {FlowEntry} */
 	record(flow) {
+		/** @type {FlowEntry} */
 		const entry = {
 			id: ++this.seq,
 			at: new Date().toISOString(),
@@ -56,6 +76,7 @@ export class FlowLog {
 		return entry;
 	}
 
+	/** @param {number} [limit] @returns {FlowEntry[]} */
 	list(limit = 100) {
 		return this.flows.slice(-limit);
 	}

@@ -30,11 +30,12 @@ import {
 export const LEGY_IV = Buffer.from([78, 9, 72, 62, 56, 245, 255, 114, 128, 18, 123, 158, 251, 92, 45, 51]);
 export const LEGY_LE = 7;
 
+/** @returns {{ publicKeyPem: string, privateKeyPem: string }} */
 export function generateLegyKeyPair() {
 	const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 	return {
-		publicKeyPem: publicKey.export({ type: "spki", format: "pem" }),
-		privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }),
+		publicKeyPem: String(publicKey.export({ type: "spki", format: "pem" })),
+		privateKeyPem: String(privateKey.export({ type: "pkcs8", format: "pem" })),
 	};
 }
 
@@ -44,6 +45,7 @@ const u16be = (n) => {
 	return b;
 };
 
+/** @param {Record<string, string>} headers @returns {Buffer} */
 export function encodeLegyHeaders(headers) {
 	const parts = [];
 	const entries = Object.entries(headers);
@@ -57,6 +59,7 @@ export function encodeLegyHeaders(headers) {
 	return Buffer.concat([u16be(body.length), body]);
 }
 
+/** @param {Buffer} data @returns {{ headers: Record<string, string>, data: Buffer }} */
 export function decodeLegyHeaders(data) {
 	let offset = 0;
 	const readU16 = () => {
@@ -66,6 +69,7 @@ export function decodeLegyHeaders(data) {
 	};
 	const dataLength = readU16() + 2;
 	const count = readU16();
+	/** @type {Record<string, string>} */
 	const headers = {};
 	for (let i = 0; i < count; i++) {
 		const klen = readU16();
@@ -78,6 +82,7 @@ export function decodeLegyHeaders(data) {
 	return { headers, data: data.subarray(dataLength) };
 }
 
+/** @param {Buffer} data @param {number} [seed] @returns {number} */
 export function xxhash32(data, seed = 0) {
 	const P1 = 0x9e3779b1, P2 = 0x85ebca77, P3 = 0xc2b2ae3d, P4 = 0x27d4eb2f, P5 = 0x165667b1;
 	const rotl = (v, b) => ((v << b) | (v >>> (32 - b))) >>> 0;
@@ -115,6 +120,7 @@ export function xxhash32(data, seed = 0) {
 	return h >>> 0;
 }
 
+/** @param {Buffer} key @param {Buffer} data @returns {Buffer} */
 export function legyHmac(key, data) {
 	const opad = Buffer.alloc(16);
 	const ipad = Buffer.alloc(16);
@@ -138,6 +144,9 @@ function aesDecrypt(key, ciphertext) {
 }
 
 /** Client side: build an /enc request body + x-lcs for a given public key. */
+/** @param {{ publicKeyPem: string, aesKey: Buffer, path: string,
+ *   accessToken: string, body: Buffer }} input
+ * @returns {{ xLcs: string, payload: Buffer }} */
 export function encryptLegyRequest({ publicKeyPem, aesKey, path, accessToken, body }) {
 	const innerHeaders = { "x-lpqs": path };
 	if (accessToken) innerHeaders["x-lt"] = accessToken;
@@ -154,6 +163,8 @@ export function encryptLegyRequest({ publicKeyPem, aesKey, path, accessToken, bo
 }
 
 /** Client side: decrypt an /enc response body. Returns { headers, data }. */
+/** @param {{ aesKey: Buffer, body: Buffer }} input
+ * @returns {{ headers: Record<string, string>, data: Buffer }} */
 export function decryptLegyResponse({ aesKey, body }) {
 	let decrypted = aesDecrypt(aesKey, body);
 	if (decrypted[0] === LEGY_LE) decrypted = decrypted.subarray(1);
@@ -166,6 +177,9 @@ export function decryptLegyResponse({ aesKey, body }) {
  * cannot be decrypted with the mock private key (e.g. unmodified linejs
  * encrypting to LINE's key) or the hmac does not verify.
  */
+/** @param {{ privateKeyPem: string, xLcs: string | undefined, body: Buffer }} input
+ * @returns {{ path: string, accessToken: string, headers: Record<string, string>,
+ *   body: Buffer, aesKey: Buffer } | null} */
 export function decryptLegyRequest({ privateKeyPem, xLcs, body }) {
 	try {
 		if (!xLcs || !xLcs.startsWith("0008")) return null;
@@ -188,6 +202,7 @@ export function decryptLegyRequest({ privateKeyPem, xLcs, body }) {
 }
 
 /** Server side: encrypt an /enc response for the client's AES key. */
+/** @param {{ aesKey: Buffer, status?: number, body: Buffer }} input @returns {Buffer} */
 export function encryptLegyResponse({ aesKey, status = 200, body }) {
 	const plaintext = Buffer.concat([
 		Buffer.from([LEGY_LE]),
@@ -197,6 +212,7 @@ export function encryptLegyResponse({ aesKey, status = 200, body }) {
 	return aesEncrypt(aesKey, plaintext);
 }
 
+/** @returns {Buffer} */
 export function newLegyAesKey() {
 	return randomBytes(16);
 }

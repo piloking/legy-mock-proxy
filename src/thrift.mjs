@@ -9,6 +9,13 @@
 // Reading produces plain objects keyed by field id:
 //   struct -> { fid: value }, list/set -> array, map -> { key: value },
 //   binary that is not valid UTF-8 -> Buffer, i64 -> number (bigint if unsafe).
+//
+// Types: src/types.mjs. NestedArray is the write-side shape;
+// ThriftStruct (Record<fid, any>) is the generic read-side shape.
+
+/** @typedef {import("./types.mjs").NestedArray} NestedArray */
+/** @typedef {import("./types.mjs").ThriftStruct} ThriftStruct */
+/** @typedef {import("./types.mjs").ThriftMessage} ThriftMessage */
 
 export const TType = {
 	STOP: 0,
@@ -26,19 +33,23 @@ export const TType = {
 	LIST: 15,
 };
 
+/** @type {Record<number, number>} */
 const COMPACT_OF = { 2: 2, 3: 3, 4: 7, 6: 4, 8: 5, 10: 6, 11: 8, 12: 12, 13: 11, 14: 10, 15: 9 };
+/** @type {Record<number, number>} */
 const TTYPE_OF_COMPACT = { 1: 2, 2: 2, 3: 3, 4: 6, 5: 8, 6: 10, 7: 4, 8: 11, 9: 15, 10: 14, 11: 13, 12: 12 };
 
 class Writer {
-	constructor() {
-		this.chunks = [];
-	}
+	/** @type {Buffer[]} */
+	chunks = [];
+	/** @param {Buffer | number[]} b */
 	bytes(b) {
 		this.chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(b));
 	}
+	/** @param {number} b */
 	byte(b) {
 		this.chunks.push(Buffer.from([b & 0xff]));
 	}
+	/** @param {number | bigint} value */
 	varint(value) {
 		let v = BigInt(value);
 		const out = [];
@@ -50,30 +61,39 @@ class Writer {
 		} while (v > 0n);
 		this.bytes(out);
 	}
+	/** @param {number | bigint} value */
 	zigzag(value) {
 		const v = BigInt(value);
 		this.varint((v << 1n) ^ (v >> 63n));
 	}
+	/** @returns {Buffer} */
 	buffer() {
 		return Buffer.concat(this.chunks);
 	}
 }
 
 class Reader {
+	/** @type {Buffer} */
+	buf;
+	/** @type {number} */
+	pos = 0;
+	/** @param {Buffer | Uint8Array} buf */
 	constructor(buf) {
 		this.buf = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-		this.pos = 0;
 	}
+	/** @returns {number} */
 	byte() {
 		if (this.pos >= this.buf.length) throw new Error("thrift: unexpected end of buffer");
 		return this.buf[this.pos++];
 	}
+	/** @param {number} n @returns {Buffer} */
 	bytes(n) {
 		if (this.pos + n > this.buf.length) throw new Error("thrift: unexpected end of buffer");
 		const out = this.buf.subarray(this.pos, this.pos + n);
 		this.pos += n;
 		return out;
 	}
+	/** @returns {bigint} */
 	varint() {
 		let result = 0n;
 		let shift = 0n;
@@ -85,12 +105,14 @@ class Reader {
 			if (shift > 70n) throw new Error("thrift: varint too long");
 		}
 	}
+	/** @returns {bigint} */
 	zigzag() {
 		const v = this.varint();
 		return (v >> 1n) ^ -(v & 1n);
 	}
 }
 
+/** @param {bigint} v @returns {number | bigint} */
 function toJsInt(v) {
 	if (v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER)) {
 		return Number(v);
@@ -98,6 +120,7 @@ function toJsInt(v) {
 	return v;
 }
 
+/** @param {Buffer} buf @returns {string | Buffer} */
 function binaryOrString(buf) {
 	try {
 		return new TextDecoder("utf-8", { fatal: true }).decode(buf);
@@ -108,6 +131,7 @@ function binaryOrString(buf) {
 
 // ---------- Compact protocol ----------
 
+/** @param {Writer} w @param {number} type @param {any} value */
 function writeCompactValue(w, type, value) {
 	switch (type) {
 		case TType.BOOL:
@@ -169,6 +193,7 @@ function writeCompactValue(w, type, value) {
 	}
 }
 
+/** @param {number} keyType @param {string} k @returns {string | number | boolean} */
 function coerceKey(keyType, k) {
 	if (keyType === TType.I32 || keyType === TType.I64 || keyType === TType.BYTE || keyType === TType.I16) {
 		return Number(k);
@@ -177,6 +202,7 @@ function coerceKey(keyType, k) {
 	return k;
 }
 
+/** @param {Writer} w @param {NestedArray} [fields] */
 function writeCompactStruct(w, fields) {
 	let lastFid = 0;
 	for (const field of fields ?? []) {
@@ -201,6 +227,7 @@ function writeCompactStruct(w, fields) {
 	w.byte(0);
 }
 
+/** @param {Reader} r @param {number} type @returns {any} */
 function readCompactValue(r, type) {
 	switch (type) {
 		case TType.BOOL:
@@ -250,7 +277,9 @@ function readCompactValue(r, type) {
 	}
 }
 
+/** @param {Reader} r @returns {ThriftStruct} */
 function readCompactStruct(r) {
+	/** @type {ThriftStruct} */
 	const out = {};
 	let lastFid = 0;
 	for (;;) {
@@ -271,6 +300,7 @@ function readCompactStruct(r) {
 
 // ---------- Binary protocol ----------
 
+/** @param {Writer} w @param {number} type @param {any} value */
 function writeBinaryValue(w, type, value) {
 	switch (type) {
 		case TType.BOOL:
@@ -344,6 +374,7 @@ function writeBinaryValue(w, type, value) {
 	}
 }
 
+/** @param {Writer} w @param {NestedArray} [fields] */
 function writeBinaryStruct(w, fields) {
 	for (const field of fields ?? []) {
 		if (!field) continue;
@@ -361,6 +392,7 @@ function writeBinaryStruct(w, fields) {
 	w.byte(0);
 }
 
+/** @param {Reader} r @param {number} type @returns {any} */
 function readBinaryValue(r, type) {
 	switch (type) {
 		case TType.BOOL:
@@ -407,7 +439,9 @@ function readBinaryValue(r, type) {
 	}
 }
 
+/** @param {Reader} r @returns {ThriftStruct} */
 function readBinaryStruct(r) {
+	/** @type {ThriftStruct} */
 	const out = {};
 	for (;;) {
 		const type = r.byte();
@@ -423,6 +457,10 @@ function readBinaryStruct(r) {
 /**
  * Encode a thrift message. protocol: 4 = compact, 3 = binary.
  * `fields` is a NestedArray for the args/result struct.
+ * @param {NestedArray} fields
+ * @param {string} name
+ * @param {number} [protocol]
+ * @returns {Buffer}
  */
 export function writeMessage(fields, name, protocol = 4) {
 	const w = new Writer();
@@ -444,6 +482,8 @@ export function writeMessage(fields, name, protocol = 4) {
 /**
  * Decode a thrift message. Returns { name, protocol, data } where data is
  * keyed by field id.
+ * @param {Buffer | Uint8Array} buf
+ * @returns {ThriftMessage}
  */
 export function readMessage(buf) {
 	const r = new Reader(buf);
@@ -467,7 +507,8 @@ export function readMessage(buf) {
 	throw new Error(`thrift: unknown message header byte 0x${first.toString(16)}`);
 }
 
-/** Encode a bare struct (no message header), e.g. an E2EE keychain. */
+/** Encode a bare struct (no message header), e.g. an E2EE keychain.
+ * @param {NestedArray} fields @param {number} [protocol] @returns {Buffer} */
 export function writeStruct(fields, protocol = 4) {
 	const w = new Writer();
 	if (protocol === 4) writeCompactStruct(w, fields);
@@ -475,6 +516,7 @@ export function writeStruct(fields, protocol = 4) {
 	return w.buffer();
 }
 
+/** @param {Buffer | Uint8Array} buf @param {number} [protocol] @returns {ThriftStruct} */
 export function readStruct(buf, protocol = 4) {
 	const r = new Reader(buf);
 	return protocol === 4 ? readCompactStruct(r) : readBinaryStruct(r);

@@ -15,19 +15,57 @@ import * as thriftCodec from "./codec-thrift.mjs";
 const REWRITE_LIMIT = 8 * 1024 * 1024;
 const STREAMING_PATHS = [/^\/P4/, /^\/P5/, /^\/NP4/, /^\/NP5/, /^\/SYNC4/, /^\/SYNC3/, /^\/PUSH\//];
 
+/** @typedef {object} ProxyOptions
+ * @property {number} [mockPort] mock backend plain HTTP port
+ * @property {CertificateAuthority} [ca]
+ * @property {string} [caDataDir]
+ * @property {string | import("./rules.mjs").RuleConfig} [rules] preset name | config
+ * @property {{ onRequest?: (ctx: any) => any, onResponse?: (ctx: any) => any }} [hook]
+ * @property {Record<string, import("./upstream.mjs").UpstreamTarget>} [upstreamMap]
+ * @property {string} [dohUrl]
+ * @property {boolean} [upstreamInsecure]
+ * @property {string} [adminToken]
+ * @property {string} [capturePath]
+ * @property {boolean} [captureBodies]
+ * @property {boolean} [unmaskTokens]
+ * @property {string[]} [clientAllowlist] remote IPs; empty = allow all
+ * @property {boolean} [log]
+ */
+
+/** TLS socket carrying the SNI host/port seen at ingress (mock-internal).
+ * @typedef {import("node:tls").TLSSocket & {
+ *   __legyHost?: string, __legyPort?: number, __legySawRequest?: boolean,
+ * }} LegyTlsSocket */
+
 export class LegyProxy {
-	/**
-	 * options: {
-	 *   mockPort,               // mock backend plain HTTP port
-	 *   ca / caDataDir,
-	 *   rules: preset name | config object,
-	 *   hook: { onRequest(ctx), onResponse(ctx) },
-	 *   upstreamMap, dohUrl, upstreamInsecure,
-	 *   adminToken, capturePath, captureBodies, unmaskTokens,
-	 *   clientAllowlist: string[] (remote IPs; empty = allow all),
-	 *   log: boolean,
-	 * }
-	 */
+	/** @type {ProxyOptions} */
+	options;
+	/** @type {number} */
+	mockPort;
+	/** @type {CertificateAuthority} */
+	ca;
+	/** @type {RuleEngine} */
+	rules;
+	/** @type {ProxyOptions["hook"] | null} */
+	hook;
+	/** @type {Upstream} */
+	upstream;
+	/** @type {FlowLog} */
+	flowLog;
+	/** @type {Map<string, number>} host -> expiry (pinning fallback) */
+	tunnelHosts;
+	/** @type {(import("node:http").Server | import("node:net").Server)[]} */
+	servers;
+	/** @type {Set<import("node:net").Socket>} */
+	sockets;
+	/** @type {import("node:http").Server} */
+	httpCore;
+	/** @type {number} */
+	connectPort;
+	/** @type {number} */
+	tlsPort;
+
+	/** @param {ProxyOptions} [options] */
 	constructor(options = {}) {
 		this.options = options;
 		this.mockPort = options.mockPort ?? 8917;
@@ -56,6 +94,8 @@ export class LegyProxy {
 		this.httpCore.requestTimeout = 0;
 	}
 
+	/** @param {{ connectPort?: number, tlsPort?: number, host?: string }} [options]
+	 * @returns {Promise<LegyProxy>} */
 	async listen({ connectPort = 8918, tlsPort = 8943, host = "0.0.0.0" } = {}) {
 		// Explicit CONNECT proxy (+ plain HTTP absolute-form + admin).
 		const connectServer = http.createServer((req, res) => {
@@ -70,21 +110,22 @@ export class LegyProxy {
 		connectServer.on("connect", (req, socket, head) => this.#connect(req, socket, head));
 		connectServer.on("upgrade", (req, socket, head) => this.#upgrade(req, socket, head));
 		await listenOn(connectServer, connectPort, host);
-		this.connectPort = connectServer.address().port;
+		this.connectPort = /** @type {import("node:net").AddressInfo} */ (connectServer.address()).port;
 		this.servers.push(connectServer);
 
 		// TLS-direct listener (hosts override / transparent REDIRECT).
 		const tlsServer = net.createServer((socket) => this.#tlsDirect(this.#track(socket)));
 		await listenOn(tlsServer, tlsPort, host);
-		this.tlsPort = tlsServer.address().port;
+		this.tlsPort = /** @type {import("node:net").AddressInfo} */ (tlsServer.address()).port;
 		this.servers.push(tlsServer);
 		return this;
 	}
 
+	/** @returns {Promise<void>} */
 	async close() {
 		for (const socket of this.sockets ?? []) socket.destroy();
 		for (const server of this.servers) {
-			server.closeAllConnections?.();
+			if ("closeAllConnections" in server) server.closeAllConnections();
 			await new Promise((resolve) => server.close(() => resolve()));
 		}
 		this.servers = [];
@@ -182,7 +223,7 @@ export class LegyProxy {
 		// socket, so peeked bytes (ClientHello / CONNECT head) are fed
 		// through a wrapping Duplex that replays them first.
 		const transport = initial ? new ReplayDuplex(socket, initial) : socket;
-		const tlsSocket = new tls.TLSSocket(transport, {
+		const tlsSocket = /** @type {LegyTlsSocket} */ (new tls.TLSSocket(transport, {
 			isServer: true,
 			cert: leaf.certPem,
 			key: leaf.keyPem,
@@ -195,7 +236,7 @@ export class LegyProxy {
 					cb(err);
 				}
 			},
-		});
+		}));
 		tlsSocket.__legyHost = host;
 		tlsSocket.__legyPort = port;
 		const connectedAt = Date.now();
@@ -244,7 +285,7 @@ export class LegyProxy {
 
 	async #handleHttp(req, res) {
 		const started = Date.now();
-		const socket = req.socket;
+		const socket = /** @type {LegyTlsSocket} */ (req.socket);
 		socket.__legySawRequest = true;
 		let host = socket.__legyHost;
 		let port = socket.__legyPort ?? 443;
@@ -277,6 +318,7 @@ export class LegyProxy {
 			(this.rules.needsThriftMethod() ||
 				rule.action === "rewrite" ||
 				Boolean(this.hook?.onRequest));
+		/** @type {Buffer | null} */
 		let requestBody = null;
 		if (needsBody && !streaming) {
 			requestBody = await readBodyLimited(req, REWRITE_LIMIT);
@@ -449,6 +491,7 @@ export class LegyProxy {
 			}
 			chunks.push(chunk);
 		}
+		/** @type {Buffer} */
 		let body = Buffer.concat(chunks);
 		let headers = { ...upstreamRes.headers };
 		let status = upstreamRes.statusCode;
@@ -627,7 +670,8 @@ function tryDecodeThrift(body) {
 	}
 }
 
-/** Parse SNI from a TLS ClientHello. Returns host, null (no SNI), or undefined (need more data). */
+/** Parse SNI from a TLS ClientHello. Returns host, null (no SNI), or undefined (need more data).
+ * @param {Buffer} buffer @returns {string | null | undefined} */
 export function parseSni(buffer) {
 	try {
 		if (buffer.length < 5) return undefined;

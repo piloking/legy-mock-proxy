@@ -19,8 +19,14 @@
   "scripts": {
     "start": "node ./bin/legy-mock-proxy.mjs",
     "test": "node --test --test-concurrency=1 test/*.test.mjs",
-    "start:proxy": "node ./bin/legy-mock-proxy.mjs start"
+    "start:proxy": "node ./bin/legy-mock-proxy.mjs start",
+    "typecheck": "tsc --noEmit"
   },
   "type": "module",
-  "version": "0.2.0"
+  "version": "0.2.0",
+  "devDependencies": {
+    "@evex-dev/linejs-types": "^3.6.14",
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3"
+  }
 }

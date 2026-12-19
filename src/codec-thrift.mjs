@@ -35,6 +35,21 @@
 //
 // Node standard library only; no dependencies.
 
+/** Generic thrift tree node (lossless rewrite codec).
+ * @typedef {object} ThriftTreeField
+ * @property {number} fid
+ * @property {number} type
+ * @property {any} value
+ */
+/** @typedef {object} ThriftTree
+ * @property {string} name
+ * @property {number} protocol
+ * @property {ThriftTreeField[]} fields
+ * @property {number} messageType
+ * @property {number} seqId
+ * @property {Buffer | Uint8Array} [trailing]
+ */
+
 export const TType = {
 	STOP: 0,
 	VOID: 1,
@@ -315,6 +330,7 @@ function readStruct(r, protocol, depth) {
  * (plus `trailing` Buffer when bytes follow the top-level struct), or null
  * when the buffer is not a message this codec can reproduce losslessly.
  */
+/** @param {Buffer | Uint8Array | ArrayBuffer} buffer @returns {ThriftTree | null} */
 export function decodeThriftTree(buffer) {
 	try {
 		let buf;
@@ -563,6 +579,7 @@ function writeStruct(w, protocol, fields, depth) {
  * when absent; `trailing`, when present, is appended verbatim. Throws on a
  * malformed tree rather than silently dropping fields.
  */
+/** @param {ThriftTree} tree @returns {Buffer} */
 export function encodeThriftTree(tree) {
 	if (!tree || typeof tree !== "object") throw new Error("thrift: tree must be an object");
 	const { name, protocol, fields } = tree;
@@ -626,6 +643,7 @@ function parentFields(fields, fidPath) {
 }
 
 /** Look up a field by fid path, e.g. getField(tree.fields, [2, 10]). */
+/** @param {ThriftTreeField[]} fields @param {number[]} fidPath @returns {ThriftTreeField | null} */
 export function getField(fields, fidPath) {
 	if (!isValidPath(fidPath)) return undefined;
 	const parent = parentFields(fields, fidPath);
@@ -801,6 +819,7 @@ function coerceMapKey(keyType, k) {
  * without mutating when a parent struct is missing or the value cannot
  * represent the type.
  */
+/** @param {ThriftTreeField[]} fields @param {number[]} fidPath @param {any} value @param {number} [type] @returns {boolean} */
 export function setField(fields, fidPath, value, type) {
 	if (!isValidPath(fidPath)) return false;
 	if (type !== undefined && !VALID_TYPES.has(type)) return false;
@@ -822,6 +841,7 @@ export function setField(fields, fidPath, value, type) {
 }
 
 /** Remove the first field at fidPath. Returns whether one was removed. */
+/** @param {ThriftTreeField[]} fields @param {number[]} fidPath @returns {boolean} */
 export function deleteField(fields, fidPath) {
 	if (!isValidPath(fidPath)) return false;
 	const parent = parentFields(fields, fidPath);
@@ -909,7 +929,9 @@ function assignPlain(out, aggregated, key, value) {
  * become nested objects, lists/sets arrays, maps objects keyed by the
  * stringified key.
  */
+/** @param {ThriftTreeField[]} fields @returns {Record<number, any>} */
 export function treeToPlain(fields) {
+	/** @type {Record<number, any>} */
 	const out = {};
 	if (!Array.isArray(fields)) return out;
 	const aggregated = new Set();

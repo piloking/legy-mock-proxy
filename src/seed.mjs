@@ -1,9 +1,18 @@
 // Seed data for the mock. MIDs are mock values (prefix letter + 32 hex chars,
 // the same shape linejs expects for toType detection).
+//
+// Types: src/types.mjs (linejs-types based). Seed structs are the
+// internal Mock* shapes the encoders in server.mjs turn into thrift.
 
+/** @typedef {import("./types.mjs").MockMessage} MockMessage */
+/** @typedef {import("./types.mjs").MockFriend} MockFriend */
+/** @typedef {import("./types.mjs").SeedState} SeedState */
+
+/** @param {string} prefix @param {number} n @returns {string} */
 const mid = (prefix, n) => prefix + n.toString(16).padStart(32, "0");
 
 export const SELF_MID = mid("u", 1);
+/** @type {MockFriend[]} */
 export const FRIENDS = [
 	{ mid: mid("u", 2), displayName: "佐藤 花", statusMessage: "モックの友だち1", userid: "mock_hana" },
 	{ mid: mid("u", 3), displayName: "鈴木 健", statusMessage: "モックの友だち2", userid: "mock_ken" },
@@ -13,12 +22,29 @@ export const FRIENDS = [
 export const GROUP_MID = mid("c", 100);
 export const GROUP_NAME = "モック開発グループ";
 
+// Square (OpenChat) seed. MID prefixes follow the real shapes the adapter
+// relies on: square "s", square chat "m", square member "p" (each + 32 hex).
+export const SQUARE_MID = mid("s", 200);
+export const SQUARE2_MID = mid("s", 201);
+export const SQUARE_CHAT_MID = mid("m", 400);
+export const SQUARE_CHAT2_MID = mid("m", 401);
+export const SQUARE_CHAT3_MID = mid("m", 402);
+export const SELF_SQUARE_MEMBER_MID = mid("p", 300);
+export const SELF_SQUARE2_MEMBER_MID = mid("p", 310);
+
 const T0 = 1766000000000; // fixed base time for seed messages
 
 // contentType: 0 NONE(text) 1 IMAGE 7 STICKER 14 FILE
+/** @returns {MockMessage[]} */
 export function seedMessages() {
 	let id = 1000000000000000000n;
 	const nextId = () => String(id++);
+	/**
+	 * @param {string} from @param {string} to
+	 * @param {number} toType MIDType numeric
+	 * @param {string} [text] @param {Partial<MockMessage>} [extra]
+	 * @returns {MockMessage}
+	 */
 	const msg = (from, to, toType, text, extra = {}) => ({
 		id: nextId(),
 		from,
@@ -70,6 +96,199 @@ export function seedMessages() {
 	];
 }
 
+
+// contentType / toType: square chat messages use toType 4 (SQUARE_CHAT) and
+// `from` is the sender's squareMemberMid ("p..."), not the user mid.
+/**
+ * @returns {{ squares: import("./types.mjs").MockSquare[],
+ *   squareChats: import("./types.mjs").MockSquareChat[],
+ *   squareMembers: import("./types.mjs").MockSquareMember[],
+ *   squareMessages: MockMessage[] }}
+ */
+function seedSquares() {
+	const [hana, ken, aoi, sho] = FRIENDS;
+	/**
+	 * @param {number} n @param {string} squareMid @param {string} displayName
+	 * @param {number} role SquareMemberRole numeric
+	 * @param {string} userMid
+	 * @returns {import("./types.mjs").MockSquareMember}
+	 */
+	const member = (n, squareMid, displayName, role, userMid) => ({
+		squareMemberMid: mid("p", n),
+		squareMid,
+		displayName,
+		role, // 1 ADMIN, 2 CO_ADMIN, 10 MEMBER
+		membershipState: 2, // JOINED
+		ableToReceiveMessage: true,
+		revision: 1,
+		createdAt: T0,
+		userMid,
+	});
+	const squareMembers = [
+		member(300, SQUARE_MID, "モック 自分", 1, SELF_MID),
+		member(301, SQUARE_MID, hana.displayName, 2, hana.mid),
+		member(302, SQUARE_MID, ken.displayName, 10, ken.mid),
+		member(303, SQUARE_MID, aoi.displayName, 10, aoi.mid),
+		member(310, SQUARE2_MID, "モック 自分", 10, SELF_MID),
+		member(311, SQUARE2_MID, sho.displayName, 1, sho.mid),
+		member(312, SQUARE2_MID, aoi.displayName, 10, aoi.mid),
+	];
+	const squares = [
+		{
+			mid: SQUARE_MID,
+			name: "モック開発スクエア",
+			welcomeMessage: "モック開発スクエアへようこそ",
+			desc: "legy-mock-proxy の Square 表示確認用スクエア",
+			searchable: true,
+			type: 1, // OPEN
+			categoryId: 1,
+			revision: 1,
+			state: 0, // ALIVE
+			createdAt: T0,
+		},
+		{
+			mid: SQUARE2_MID,
+			name: "モック趣味スクエア",
+			welcomeMessage: "",
+			desc: "趣味トーク用のモックスクエア",
+			searchable: true,
+			type: 1,
+			categoryId: 2,
+			revision: 1,
+			state: 0,
+			createdAt: T0,
+		},
+	];
+	const squareChats = [
+		{
+			squareChatMid: SQUARE_CHAT_MID,
+			squareMid: SQUARE_MID,
+			type: 4, // SQUARE_DEFAULT
+			name: "メイン雑談",
+			squareChatRevision: 1,
+			maxMemberCount: 5000,
+			state: 0, // ALIVE
+			memberMids: [mid("p", 300), mid("p", 301), mid("p", 302), mid("p", 303)],
+			createdTime: T0,
+		},
+		{
+			squareChatMid: SQUARE_CHAT2_MID,
+			squareMid: SQUARE_MID,
+			type: 1, // OPEN
+			name: "開発メモ",
+			squareChatRevision: 1,
+			maxMemberCount: 5000,
+			state: 0,
+			memberMids: [mid("p", 300), mid("p", 301), mid("p", 302)],
+			createdTime: T0,
+		},
+		{
+			squareChatMid: SQUARE_CHAT3_MID,
+			squareMid: SQUARE2_MID,
+			type: 4,
+			name: "趣味トーク",
+			squareChatRevision: 1,
+			maxMemberCount: 5000,
+			state: 0,
+			memberMids: [mid("p", 310), mid("p", 311), mid("p", 312)],
+			createdTime: T0,
+		},
+	];
+	let id = 3000000000000000000n;
+	/**
+	 * @param {string} from @param {string} to @param {string} [text]
+	 * @param {Partial<MockMessage>} [extra] @returns {MockMessage}
+	 */
+	const msg = (from, to, text, extra = {}) => ({
+		id: String(id++),
+		from,
+		to,
+		toType: 4, // SQUARE_CHAT
+		createdTime: T0 + Number(id % 100000n) * 60000,
+		text,
+		contentType: 0,
+		contentMetadata: {},
+		readCount: 0,
+		reactions: [],
+		readBySelf: true,
+		...extra,
+	});
+	const squareMessages = [
+		// メイン雑談 (last message unread)
+		msg(mid("p", 301), SQUARE_CHAT_MID, "スクエアのメイン雑談です。よろしく！"),
+		msg(mid("p", 302), SQUARE_CHAT_MID, "Square mock の表示確認中"),
+		msg(mid("p", 300), SQUARE_CHAT_MID, "既読とリアクションの確認用メッセージ", {
+			readCount: 2,
+			reactions: [{ fromUserMid: mid("p", 301), atMillis: T0 + 3600000, reactionType: 3 }],
+		}),
+		msg(mid("p", 303), SQUARE_CHAT_MID, "未読のスクエアメッセージです", { readBySelf: false }),
+		// 開発メモ
+		msg(mid("p", 302), SQUARE_CHAT2_MID, "開発メモ: fetchSquareChatEvents は BACKWARD"),
+		msg(mid("p", 300), SQUARE_CHAT2_MID, "了解。syncToken がカーソルになる", { readCount: 1 }),
+		// 趣味トーク (last message unread)
+		msg(mid("p", 310), SQUARE_CHAT3_MID, "趣味トーク開始", { readCount: 1 }),
+		msg(mid("p", 311), SQUARE_CHAT3_MID, "未読ありの趣味トークです", { readBySelf: false }),
+	];
+	return { squares, squareChats, squareMembers, squareMessages };
+}
+
+// Note seed (group note + square note). Internal shape carries likedBy /
+// comments; the REST layer derives likeCount / likedByMe / commentCount.
+/** @returns {import("./types.mjs").MockNote[]} */
+function seedNotes() {
+	const [hana, ken] = FRIENDS;
+	/**
+	 * @param {number} n @param {string} chatMid @param {string} title
+	 * @param {string} body @param {string} authorMid @param {string} authorName
+	 * @param {Partial<import("./types.mjs").MockNote>} [extra]
+	 * @returns {import("./types.mjs").MockNote}
+	 */
+	const note = (n, chatMid, title, body, authorMid, authorName, extra = {}) => ({
+		postId: `mock-note-${n}`,
+		chatMid,
+		title,
+		body,
+		authorMid,
+		authorName,
+		createdAt: T0 + n * 3600000,
+		updatedAt: T0 + n * 3600000,
+		likedBy: [],
+		comments: [],
+		...extra,
+	});
+	/**
+	 * @param {number} n @param {string} postId @param {string} authorMid
+	 * @param {string} authorName @param {string} text
+	 * @returns {import("./types.mjs").MockNoteComment}
+	 */
+	const comment = (n, postId, authorMid, authorName, text) => ({
+		commentId: `mock-note-comment-${n}`,
+		postId,
+		authorMid,
+		authorName,
+		text,
+		createdAt: T0 + n * 1800000,
+	});
+	return [
+		note(1, GROUP_MID, "グループノートのサンプル", "グループnoteの表示確認用本文です。", hana.mid, hana.displayName, {
+			likedBy: [SELF_MID, ken.mid],
+			comments: [comment(1, "mock-note-1", SELF_MID, "モック 自分", "コメントのサンプルです")],
+		}),
+		note(2, GROUP_MID, "議事メモ（モック）", "決まったこと: note mock は REST JSON。", SELF_MID, "モック 自分", {
+			likedBy: [hana.mid],
+			comments: [comment(2, "mock-note-2", ken.mid, ken.displayName, "了解です")],
+		}),
+		note(3, SQUARE_CHAT_MID, "スクエアノートのサンプル", "Square noteの表示確認用本文です。", mid("p", 301), hana.displayName, {
+			likedBy: [SELF_MID],
+			comments: [comment(3, "mock-note-3", mid("p", 302), ken.displayName, "スクエア側コメント")],
+		}),
+		note(4, SQUARE_CHAT_MID, "お知らせ（モック）", "メイン雑談のノート2件目。", mid("p", 300), "モック 自分", {
+			comments: [comment(4, "mock-note-4", mid("p", 301), hana.displayName, "確認しました")],
+		}),
+	];
+}
+
+/** @returns {SeedState} */
 export function seedState() {
 	const messages = seedMessages();
 	// Everything is already read except 田中 翔's two messages.
@@ -91,6 +310,8 @@ export function seedState() {
 		},
 	];
 	return {
+		...seedSquares(),
+		notes: seedNotes(),
 		profile: {
 			mid: SELF_MID,
 			userid: "mock_self",

@@ -9,6 +9,10 @@
 //                   [--data-dir ~/.legy-mock-proxy] [--log]
 //                   [--accept-qr-certificate] [--force-refresh-once]
 //                   [--upstream-insecure] [--capture flows.ndjson]
+//                   [--upstream-map host=http://127.0.0.1:PORT,...]
+//                     (point upstream at a local mock for self-contained
+//                      passthrough/rewrite checks; config JSON may also
+//                      carry an "upstreamMap" object)
 //                   [--admin-token TOKEN] [--allow 192.168.1.10,...]
 //   legy-mock-proxy [--port ...]        (same as start, mock only if --no-proxy)
 //
@@ -69,6 +73,18 @@ if (startProxy) {
 	let rules = get("--preset", "observe");
 	const configPath = get("--config");
 	if (configPath) rules = JSON.parse(readFileSync(resolve(configPath), "utf8"));
+	// Upstream override for self-contained checks: config "upstreamMap"
+	// object and/or --upstream-map host=protocol://host:port,... (flag wins).
+	const upstreamMap = { ...(typeof rules === "object" ? rules.upstreamMap : undefined) };
+	for (const entry of (get("--upstream-map") ?? "").split(",").filter(Boolean)) {
+		const eq = entry.indexOf("=");
+		const url = new URL(entry.slice(eq + 1));
+		upstreamMap[entry.slice(0, eq)] = {
+			protocol: url.protocol.replace(":", ""),
+			host: url.hostname,
+			port: Number(url.port || (url.protocol === "https:" ? 443 : 80)),
+		};
+	}
 	let hook;
 	const hookPath = get("--hook");
 	if (hookPath) hook = await import(resolve(hookPath));
@@ -79,6 +95,7 @@ if (startProxy) {
 		hook,
 		log: args.includes("--log"),
 		upstreamInsecure: args.includes("--upstream-insecure"),
+		upstreamMap,
 		capturePath: get("--capture") ? resolve(get("--capture")) : undefined,
 		captureBodies: args.includes("--capture-bodies"),
 		unmaskTokens: args.includes("--unmask-tokens"),

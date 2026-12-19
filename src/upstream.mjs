@@ -13,7 +13,28 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 
+/** @typedef {object} UpstreamTarget
+ * @property {string} [protocol] "https" | "http"
+ * @property {string} host
+ * @property {number} [port]
+ * @property {string} [servername]
+ * @property {boolean} [rejectUnauthorized]
+ */
+
 export class Upstream {
+	/** @type {Record<string, UpstreamTarget>} */
+	upstreamMap;
+	/** @type {string} */
+	dohUrl;
+	/** @type {boolean} */
+	insecure;
+	/** @type {Map<string, { value: UpstreamTarget, expires: number }>} */
+	dnsCache;
+	/** @type {Map<string, import("node:http").Agent | import("node:https").Agent>} */
+	agents;
+
+	/** @param {{ upstreamMap?: Record<string, UpstreamTarget>, dohUrl?: string,
+	 *   insecure?: boolean }} [options] */
 	constructor({ upstreamMap = {}, dohUrl = "https://1.1.1.1/dns-query", insecure = false } = {}) {
 		this.upstreamMap = upstreamMap;
 		this.dohUrl = dohUrl;
@@ -22,6 +43,7 @@ export class Upstream {
 		this.agents = new Map();
 	}
 
+	/** @param {string} host @returns {Promise<UpstreamTarget>} */
 	async resolve(host) {
 		const mapped = this.upstreamMap[host];
 		if (mapped) return mapped;
@@ -39,6 +61,7 @@ export class Upstream {
 		return value;
 	}
 
+	/** @param {string} key @param {string} protocol @returns {import("node:http").Agent | import("node:https").Agent} */
 	#agent(key, protocol) {
 		if (!this.agents.has(key)) {
 			const Agent = protocol === "https" ? https.Agent : http.Agent;
@@ -50,11 +73,15 @@ export class Upstream {
 	/**
 	 * Open an upstream HTTP request. Returns the ClientRequest; caller
 	 * pipes the request body in and handles the response event.
+	 * @param {{ host: string, port?: number, method: string, path: string,
+	 *   headers: Record<string, any> }} input
+	 * @returns {Promise<import("node:http").ClientRequest>}
 	 */
 	async request({ host, port = 443, method, path, headers }) {
 		const target = await this.resolve(host);
 		const protocol = target.protocol ?? "https";
 		const lib = protocol === "https" ? https : http;
+		/** @type {import("node:https").RequestOptions & { ALPNProtocols?: string[] }} */
 		const options = {
 			host: target.host,
 			port: target.port ?? port,
@@ -72,6 +99,7 @@ export class Upstream {
 	}
 
 	/** Raw TCP connection to upstream (tunnel). */
+	/** @param {string} host @param {number} [port] @returns {Promise<import("node:net").Socket>} */
 	async connectRaw(host, port = 443) {
 		const target = await this.resolve(host);
 		return new Promise((resolve, reject) => {

@@ -46,6 +46,7 @@ node bin/legy-mock-proxy.mjs start --preset observe --log
 | `--unmask-tokens` | token類をマスクしない（明示時のみ） |
 | `--admin-token TOKEN` | admin APIトークン（`x-admin-token` ヘッダ） |
 | `--upstream-insecure` | 上流TLS証明書を検証しない（明示時のみ） |
+| `--upstream-map host=http://127.0.0.1:PORT,...` | 上流をローカルmock等へ差し替え（自己完結の通過/書き換え確認用。config JSONの `upstreamMap` でも可） |
 | `--log` | flowをstdoutへ |
 
 ## プリセットとルール
@@ -176,6 +177,44 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   ため復号できず、実サーバー同様に空404を返す**（mockクライアントは
   `src/client-fetch.mjs` の `createMockFetch(baseUrl, { legyPublicKeyPem })`
   を使い、linejs側は `legy: { encrypted: false }` にすること）。
+- Square RPC `/SQ1`: `getJoinedSquares` / `getJoinedSquareChats` /
+  `getSquareChatMembers`（continuationTokenページング付き）、
+  `fetchSquareChatEvents`（BACKWARD履歴は syncToken カーソル
+  `mock-sq-before-<messageId>`、FORWARDはイベントログ）、
+  `fetchMyEvents`（syncToken/continuationToken/limit。syncTokenなしは
+  バックログを返さず現在位置を baseline として返す polling 用仕様）、
+  `sendMessage` / `markAsRead` / `reactToMessage` / `unsendMessage`
+  （+ `getSquare` / `getSquareChat` / `getSquareMember` /
+  `destroyMessage`）。seedは Square 2件（`s...`）、SquareChat 3件
+  （`m...`、未読・既読数・リアクション付き履歴）、メンバーは自分含め
+  `p...` の squareMemberMid。送信・既読・リアクション（MUTATE_MESSAGE）・
+  取り消し（NOTIFIED_DESTROY_MESSAGE）は状態とイベントログに反映され、
+  `fetchMyEvents` / `fetchSquareChatEvents` で新着として取れる。
+  例外は SquareException 形式（404 NOT_FOUND 等）。
+- note mock: channel token発行 `issueChannelToken`（`/CH4`、戻り値
+  `token: "mock-channel-token-<channelId>"`。NOTE=`1655599932` /
+  SQUARE_NOTE=`1657618623`）と note REST JSON。
+  **この契約は linejs-app と取り決めたもので、実サーバーでは未検証。**
+  グループnoteは `/ext/note/nt/api/v57/...`、Square noteは
+  `/sn/api/v57/...` 配下で受ける（`GET /sn` と `GET /ext/note/nt`
+  自体は従来通りエラーページ）。endpointは
+  `post/list.json?chatMid=` / `post/get.json?postId=`（GET）、
+  `post/create.json` `{chatMid,title,body}` /
+  `post/update.json` `{postId,title,body}` /
+  `post/delete.json` `{postId}` /
+  `post/comment/getList.json?postId=`（GET）/
+  `post/comment/create.json` `{postId,text}` /
+  `post/like/create.json`・`post/like/cancel.json` `{postId}`（POST）。
+  認証は `X-Line-ChannelToken: mock-channel-token-...` 必須
+  （無ければ401 JSON）。応答は `{code:0, message:"ok", result:{...}}`
+  （list=`result.posts` 新しい順、get/create/update/like=`result.post`、
+  comment list=`result.comments` 古い順、comment create=
+  `result.comment` + `result.post`、delete=`result.post` + `deleted:true`）。
+  Note形は `{postId, chatMid, title, body, authorMid, authorName,
+  createdAt, updatedAt, likeCount, likedByMe, commentCount}`、Comment形は
+  `{commentId, postId, authorMid, authorName, text, createdAt}`。
+  seedはグループchatと SquareChat（メイン雑談）に各2件、コメント・
+  いいね付き。Square noteの authorMid は squareMemberMid。
 - compact送信 `/CA5`（平文）/ `/ECA5`（E2EE）。
 - OBS: `POST /obs/*` `/r/*` アップロード、`GET /r/talk/m/<id>` ダウンロード、
   スタンプ/画像プレースホルダ `GET /stickers/*`（1x1 PNG、`<img>` 用）。
@@ -188,11 +227,16 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
 
 ```
 GET  /__mock__/health
-GET  /__mock__/state            profile/friends/chats/messages/revision
+GET  /__mock__/state            profile/friends/chats/messages/squares/
+                                squareChats/squareMembers/squareMessages/
+                                notes/revision
 GET  /__mock__/requests         直近のリクエスト/RPCログ
 GET  /__mock__/legy-public-key  { publicKeyPem }
 POST /__mock__/reset
 POST /__mock__/inject-message   { from?, to?, text, contentType?, e2ee? }
+POST /__mock__/inject-square-message { from?, to?, text, contentType? }
+                                Square新着注入（to=squareChatMid、fromは
+                                squareMemberMid か user mid）
 POST /__mock__/force-refresh    次の/S4で MUST_REFRESH_V3_TOKEN を1回返す
 ```
 
@@ -204,6 +248,25 @@ import { createMockFetch } from "./src/client-fetch.mjs";
 //         legy: { encrypted: false }
 ```
 
+## 型チェック（JSDoc + linejs-types）
+
+runtime依存はゼロのまま、`@evex-dev/linejs-types`（devDependency）を
+JSDocの型として使う。内部struct型は `src/types.mjs` に集約し
+（`MockMessage` / `MockSquare` / `MockNote` 等、linejs-types の
+`Message` / `Square` / `Profile` 等を基に内部都合の差分を明記）、
+seed・server の struct生成と RPCハンドラ、thrift codec の入出力に
+`@param` / `@returns` / `@typedef {import(...)}` を付けている。
+エディタ補完は `tsconfig.json`（`src/` + `bin/` を include）で効く。
+
+```sh
+npm install        # devDependency（型のみ）を取得
+npm run typecheck  # tsc --noEmit（allowJs + checkJs）
+```
+
+`strict` は現時点では無効（既存JSへの後付けのため）。checkJs は
+型を付けた箇所の形状不整合を検出する。`test/` は linejs の
+TypeScript ソースを直接 import するため typecheck 対象外。
+
 ## テスト
 
 ```sh
@@ -214,7 +277,8 @@ npm test
 mockを立て、curl `--cacert` / Nodeクライアントを proxy 経由で通し、
 passthrough・部分mock・thrift field書き換え・tunnel・pinning fallback・
 admin切替を検証する。linejs結合テスト（QR/emailログイン、profile〜送信〜
-新着、`/enc` 経由、token refresh、OBS、compact送信）も含む。
+新着、`/enc` 経由、token refresh、OBS、compact送信、Square RPC一式、
+channel token発行〜note REST一式、proxy経由の Square/note）も含む。
 
 ## 安全ガード / 既知の制限
 
@@ -227,6 +291,8 @@ admin切替を検証する。linejs結合テスト（QR/emailログイン、prof
   ALPN http/1.1 強制でのアプリ動作（いずれも実機確認待ち）。
 - 通話（PLANET UDP）と QUIC は対象外。上流TLSフィンガープリントは
   実アプリと異なる。
-- mock backend: Square/call/timeline/LIFF なし、group E2EE鍵は
+- mock backend: call/timeline/LIFF なし、Squareは上記RPCのみ
+  （作成・参加・招待・スレッド・announcement等は NOT_IMPLEMENTED）、
+  note REST契約は実サーバー未検証、group E2EE鍵は
   `E2EE_RETRY_PLAIN`、状態はメモリ内のみ、push `/PUSH`（HTTP/2）は
   未実装で sync polling を使う。

@@ -403,8 +403,16 @@ export class CertificateAuthority {
 	#caKey;
 	#subjectDer;
 	#ski;
+	/** @type {Map<string, { certPem: string, keyPem: string }>} */
 	#leafCache = new Map();
+	/** @type {string | null} */
+	dataDir;
+	/** @type {string} */
+	caCertPem;
+	/** @type {string} */
+	caKeyPem;
 
+	/** @param {{ dataDir?: string }} [options] */
 	constructor({ dataDir } = {}) {
 		this.dataDir = dataDir ?? null;
 		if (dataDir) {
@@ -464,6 +472,7 @@ export class CertificateAuthority {
 		}
 	}
 
+	/** @param {string} dataDir @returns {CertificateAuthority} */
 	static init(dataDir) {
 		return new CertificateAuthority({ dataDir });
 	}
@@ -505,7 +514,7 @@ export class CertificateAuthority {
 			signingKey: privateKey,
 		});
 		this.caCertPem = toPem("CERTIFICATE", der);
-		this.caKeyPem = privateKey.export({ type: "pkcs8", format: "pem" });
+		this.caKeyPem = String(privateKey.export({ type: "pkcs8", format: "pem" }));
 	}
 
 	/**
@@ -513,6 +522,7 @@ export class CertificateAuthority {
 	 * SAN is exactly the host — no wildcard. IPs get an iPAddress SAN.
 	 * @returns {{ certPem: string, keyPem: string }}
 	 */
+	/** @param {string} hostname @returns {{ certPem: string, keyPem: string }} */
 	leafFor(hostname) {
 		const { host, ipVersion } = normalizeHostname(hostname);
 		const cached = this.#leafCache.get(host);
@@ -570,7 +580,7 @@ export class CertificateAuthority {
 		});
 		const leaf = {
 			certPem: toPem("CERTIFICATE", der),
-			keyPem: privateKey.export({ type: "pkcs8", format: "pem" }),
+			keyPem: String(privateKey.export({ type: "pkcs8", format: "pem" })),
 		};
 		this.#leafCache.set(host, leaf);
 		return { ...leaf };
@@ -587,6 +597,7 @@ export class CertificateAuthority {
 	 * -subject_hash_old` for both UTF8String and PrintableString
 	 * subjects, so no canonical form is needed here.
 	 */
+	/** @returns {string} */
 	subjectHashOld() {
 		const digest = crypto.createHash("md5").update(this.#subjectDer).digest();
 		return digest.readUInt32LE(0).toString(16).padStart(8, "0");
@@ -597,6 +608,7 @@ export class CertificateAuthority {
 	 * (created if needed) for installation into Android's system trust
 	 * store. Returns the file path.
 	 */
+	/** @param {string} dir @returns {string} file path */
 	exportAndroid(dir) {
 		if (!dir) throw new TypeError("exportAndroid(dir) requires a directory");
 		fs.mkdirSync(dir, { recursive: true });
@@ -606,6 +618,7 @@ export class CertificateAuthority {
 	}
 }
 
+/** @param {string} text @returns {string} */
 function ensureTrailingNewline(text) {
 	return text.endsWith("\n") ? text : text + "\n";
 }

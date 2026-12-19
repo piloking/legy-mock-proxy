@@ -63,7 +63,7 @@ export function createMockFetch(baseUrl, options = {}) {
 					"x-lhm": request.method,
 					accept: "application/x-thrift",
 				},
-				body: encrypted.payload,
+				body: new Uint8Array(encrypted.payload),
 				signal: request.signal,
 			});
 			const responseBody = Buffer.from(await response.arrayBuffer());
@@ -87,7 +87,8 @@ export function createMockFetch(baseUrl, options = {}) {
 	};
 }
 
-/** Fetch the mock's LEGY RSA public key from its admin API. */
+/** Fetch the mock's LEGY RSA public key from its admin API.
+ * @param {string} baseUrl @returns {Promise<string>} */
 export async function fetchLegyPublicKey(baseUrl) {
 	const res = await fetch(`${baseUrl.replace(/\/$/, "")}/__mock__/legy-public-key`);
 	if (!res.ok) throw new Error(`legy-public-key: HTTP ${res.status}`);

@@ -18,6 +18,38 @@
 //   { op: "thriftSet", field: "2.10" | "message.text", value }
 //   { op: "thriftDelete", field }
 
+/** @typedef {object} RuleMatch
+ * @property {string} [host] glob
+ * @property {string} [path] prefix, or "/regex/"
+ * @property {string} [method]
+ * @property {Record<string, string>} [header]
+ * @property {string} [thriftMethod]
+ */
+/** @typedef {object} RewriteOp
+ * @property {string} op
+ * @property {string} [name]
+ * @property {any} [value]
+ * @property {string} [pattern]
+ * @property {string} [replacement]
+ * @property {string} [path]
+ * @property {string | number[]} [field]
+ * @property {number} [type]
+ */
+/** @typedef {object} Rule
+ * @property {RuleMatch} [match]
+ * @property {string} action mock|passthrough|tunnel|rewrite|block|delay
+ * @property {string} [target]
+ * @property {number} [delayMs]
+ * @property {number} [blockStatus]
+ * @property {{ request?: RewriteOp[], response?: RewriteOp[] }} [rewrite]
+ */
+/** @typedef {{ preset?: string, defaultAction?: string, rules?: Rule[],
+ *   upstreamMap?: Record<string, any>,
+ *   hook?: { onRequest?: (ctx: any) => any, onResponse?: (ctx: any) => any } }} RuleConfig */
+/** @typedef {{ host?: string, path?: string, method?: string,
+ *   headers?: Record<string, any>, thriftMethod?: string }} RuleContext */
+
+/** @type {Record<string, { defaultAction: string, rules: Rule[] }>} */
 export const PRESETS = {
 	"all-mock": { defaultAction: "mock", rules: [] },
 	observe: { defaultAction: "passthrough", rules: [] },
@@ -35,6 +67,7 @@ export const PRESETS = {
 
 // Named thrift field paths for common Talk methods (fid paths).
 // Args struct is the root; result struct root has success=0, exception=1.
+/** @type {Record<string, number[]>} */
 const THRIFT_FIELD_ALIASES = {
 	"message.text": [2, 10],
 	"message.to": [2, 2],
@@ -45,6 +78,7 @@ const THRIFT_FIELD_ALIASES = {
 	"success.mid": [0, 1],
 };
 
+/** @param {string | number[]} field @returns {number[] | null} */
 export function resolveThriftFieldPath(field) {
 	if (Array.isArray(field)) return field.map(Number);
 	if (THRIFT_FIELD_ALIASES[field]) return THRIFT_FIELD_ALIASES[field];
@@ -52,11 +86,13 @@ export function resolveThriftFieldPath(field) {
 	return null;
 }
 
+/** @param {string} glob @returns {RegExp} */
 function globToRegExp(glob) {
 	const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
 	return new RegExp(`^${escaped}$`, "i");
 }
 
+/** @param {Rule} rule @param {RuleContext} ctx @returns {boolean} */
 export function matchRule(rule, ctx) {
 	const m = rule.match ?? {};
 	if (m.host && !globToRegExp(m.host).test(ctx.host ?? "")) return false;
@@ -78,10 +114,21 @@ export function matchRule(rule, ctx) {
 }
 
 export class RuleEngine {
+	/** @type {string | null} */
+	presetName;
+	/** @type {string} */
+	defaultAction;
+	/** @type {Rule[]} */
+	rules;
+	/** @type {RuleConfig["hook"] | null} */
+	hook;
+
+	/** @param {string | RuleConfig} [config] preset name or config object */
 	constructor(config = {}) {
 		this.setConfig(config);
 	}
 
+	/** @param {string | RuleConfig} [config] */
 	setConfig(config = {}) {
 		if (typeof config === "string") {
 			const preset = PRESETS[config];
@@ -94,7 +141,7 @@ export class RuleEngine {
 			this.defaultAction = config.defaultAction ?? "passthrough";
 			this.rules = config.rules ?? [];
 		}
-		this.hook = config.hook ?? null;
+		this.hook = typeof config === "string" ? null : (config.hook ?? null);
 	}
 
 	getConfig() {
@@ -127,6 +174,7 @@ export class RuleEngine {
 
 // ---------- rewrite ops ----------
 
+/** @param {string} path @returns {(string | number)[]} */
 function parseJsonPath(path) {
 	// "$.a.b[0].c" -> ["a", "b", 0, "c"]
 	if (!path.startsWith("$")) throw new Error(`json path must start with $: ${path}`);
@@ -139,6 +187,7 @@ function parseJsonPath(path) {
 	return parts;
 }
 
+/** @param {any} obj @param {RewriteOp} op @returns {any} */
 export function applyJsonOp(obj, op) {
 	const parts = parseJsonPath(op.path);
 	if (!parts.length) return obj;
@@ -150,7 +199,7 @@ export function applyJsonOp(obj, op) {
 	const last = parts[parts.length - 1];
 	if (op.op === "jsonSet") cur[last] = op.value;
 	else if (op.op === "jsonDelete") {
-		if (Array.isArray(cur)) cur.splice(last, 1);
+		if (Array.isArray(cur)) cur.splice(Number(last), 1);
 		else delete cur[last];
 	}
 	return obj;
@@ -158,8 +207,11 @@ export function applyJsonOp(obj, op) {
 
 /**
  * Apply rewrite ops to a buffered message.
- * ctx: { headers, status?, body: Buffer, thriftTree?, codec }
- * Returns { headers, status, body, changed: string[] }.
+ * @param {RewriteOp[]} ops
+ * @param {{ headers: Record<string, any>, status?: number, body: Buffer,
+ *   thriftTree?: any, codec?: any }} ctx
+ * @returns {{ headers: Record<string, any>, status: number | undefined,
+ *   body: Buffer, changed: string[] }}
  */
 export function applyRewriteOps(ops, ctx) {
 	const changed = [];
