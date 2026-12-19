@@ -177,13 +177,50 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	const chats3 = await sq.getJoinedSquareChats({ request: { limit: 100 } });
 	assert.equal(chats3.statuses[SQUARE_CHAT_MID].otherStatus.unreadMessageCount, 1);
 
+	// Admin read injection arrives as NOTIFIED_MARK_AS_READ from another
+	// member and bumps the covered messages' readCount.
+	const readInject = await fetch(mock.baseUrl + "/__mock__/inject-square-read", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ to: SQUARE_CHAT_MID, messageId: sentMsg.id }),
+	});
+	assert.equal(readInject.status, 200);
+	const readBody = await readInject.json();
+	assert.notEqual(readBody.sMemberMid, selfMember.squareMemberMid);
+	assert.equal(readBody.messageId, sentMsg.id);
+	const mineRead = await sq.fetchMyEvents({ syncToken: mine2.syncToken, limit: 100 });
+	assert.equal(mineRead.events.length, 1);
+	assert.equal(mineRead.events[0].type, "NOTIFIED_MARK_AS_READ");
+	assert.equal(mineRead.events[0].payload.notifiedMarkAsRead.sMemberMid, readBody.sMemberMid);
+	assert.equal(mineRead.events[0].payload.notifiedMarkAsRead.messageId, sentMsg.id);
+	const histRead = await sq.fetchSquareChatEvents({
+		squareChatMid: SQUARE_CHAT_MID,
+		limit: 50,
+		direction: "BACKWARD",
+	});
+	assert.equal(eventMessage(histRead.events.find((ev) => eventMessage(ev)?.id === sentMsg.id)).readCount, 1);
+	// Same reader again: event still fires, readCount does not double-count.
+	await fetch(mock.baseUrl + "/__mock__/inject-square-read", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ to: SQUARE_CHAT_MID, messageId: sentMsg.id, from: readBody.sMemberMid }),
+	});
+	const histRead2 = await sq.fetchSquareChatEvents({
+		squareChatMid: SQUARE_CHAT_MID,
+		limit: 50,
+		direction: "BACKWARD",
+	});
+	assert.equal(eventMessage(histRead2.events.find((ev) => eventMessage(ev)?.id === sentMsg.id)).readCount, 1);
+	const drained = await sq.fetchMyEvents({ syncToken: mineRead.syncToken, limit: 100 });
+	assert.deepEqual(drained.events.map((ev) => ev.type), ["NOTIFIED_MARK_AS_READ"]);
+
 	// Unsend removes it from history and emits destroy.
 	const unsent = await sq.unsendMessage({
 		squareChatMid: SQUARE_CHAT_MID,
 		messageId: sentMsg.id,
 	});
 	assert.equal(unsent.unsentMessage.state, "UNSENT");
-	const mine3 = await sq.fetchMyEvents({ syncToken: mine2.syncToken, limit: 100 });
+	const mine3 = await sq.fetchMyEvents({ syncToken: drained.syncToken, limit: 100 });
 	assert.deepEqual(mine3.events.map((ev) => ev.type), ["NOTIFIED_DESTROY_MESSAGE"]);
 	assert.equal(mine3.events[0].payload.notifiedDestroyMessage.messageId, sentMsg.id);
 	const hist3 = await sq.fetchSquareChatEvents({

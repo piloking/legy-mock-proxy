@@ -237,6 +237,12 @@ POST /__mock__/inject-message   { from?, to?, text, contentType?, e2ee? }
 POST /__mock__/inject-square-message { from?, to?, text, contentType? }
                                 Square新着注入（to=squareChatMid、fromは
                                 squareMemberMid か user mid）
+POST /__mock__/inject-square-read { from?, to?, messageId? }
+                                Square既読注入（NOTIFIED_MARK_AS_READ。
+                                from=既読者 squareMemberMid か user mid、
+                                省略時は自分以外の先頭メンバー。
+                                messageId省略時は最新メッセージまで。
+                                対象メッセージの readCount も増える）
 POST /__mock__/force-refresh    次の/S4で MUST_REFRESH_V3_TOKEN を1回返す
 ```
 

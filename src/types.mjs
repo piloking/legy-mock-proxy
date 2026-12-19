@@ -69,6 +69,8 @@
  * @property {number} readCount
  * @property {MockReaction[]} reactions
  * @property {boolean} [readBySelf] mock-only unread tracking
+ * @property {string[]} [readByMids] mock-only recorded readers (Square
+ *   injectSquareRead); seed readCount may exceed this (anonymous reads)
  */
 
 /**

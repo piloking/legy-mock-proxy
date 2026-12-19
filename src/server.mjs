@@ -543,6 +543,51 @@ export class LegyMock {
 		return this.#addSquareMessage(message, 0); // RECEIVE_MESSAGE
 	}
 
+	/**
+	 * Inject a Square read receipt (admin API / tests): a member other
+	 * than self marks messages up to messageId as read. Pushes a
+	 * NOTIFIED_MARK_AS_READ event (type 6) and bumps readCount of the
+	 * messages it covers (once per reader).
+	 * @param {{ from?: string, to?: string, messageId?: string }} [input]
+	 *   from = reader squareMemberMid or user mid (default: first other
+	 *   member), to = squareChatMid (default: first chat),
+	 *   messageId = read up to here (default: latest message in chat)
+	 * @returns {{ squareChatMid: string, sMemberMid: string, messageId: string }}
+	 */
+	injectSquareRead({ from, to, messageId } = {}) {
+		const chatMid = to ?? this.state.squareChats[0]?.squareChatMid;
+		const chat = this.#squareChatOf(chatMid);
+		if (!chat) throw new Error(`unknown squareChatMid: ${chatMid}`);
+		let readerMid = from;
+		if (!readerMid) {
+			readerMid = chat.memberMids.find((m) => !this.#isSelfSquareMember(m));
+		} else if (readerMid.startsWith("u")) {
+			readerMid =
+				this.state.squareMembers.find(
+					(m) => m.squareMid === chat.squareMid && m.userMid === readerMid,
+				)?.squareMemberMid ?? readerMid;
+		}
+		if (!readerMid) throw new Error(`no reader member in square chat: ${chatMid}`);
+		const messages = this.#squareMessagesIn(chatMid);
+		const upTo = messageId ?? messages.at(-1)?.id;
+		if (!upTo) throw new Error(`no messages in square chat: ${chatMid}`);
+		for (const m of messages) {
+			if (BigInt(m.id) > BigInt(upTo) || m.from === readerMid) continue;
+			m.readByMids = m.readByMids ?? [];
+			if (!m.readByMids.includes(readerMid)) {
+				m.readByMids.push(readerMid);
+				m.readCount = (m.readCount ?? 0) + 1;
+			}
+		}
+		this.#pushSquareEvent({
+			type: 6, // NOTIFIED_MARK_AS_READ
+			squareChatMid: chatMid,
+			messageId: upTo,
+			sMemberMid: readerMid,
+		});
+		return { squareChatMid: chatMid, sMemberMid: readerMid, messageId: upTo };
+	}
+
 	/** @param {string} fromMid @param {string} text @returns {Buffer[] | null} */
 	#encryptForSelf(fromMid, text) {
 		const friendKey = this.state.friendE2EEKeys.get(fromMid);
@@ -2539,6 +2584,15 @@ export class LegyMock {
 					squareChatMid: message.to,
 					squareEventSeq: S.squareEventSeq,
 				});
+			} catch (err) {
+				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
+			}
+		}
+		if (req.method === "POST" && path === "/__mock__/inject-square-read") {
+			try {
+				const input = JSON.parse(body.toString() || "{}");
+				const read = this.injectSquareRead(input);
+				return sendJson(200, { ok: true, ...read, squareEventSeq: S.squareEventSeq });
 			} catch (err) {
 				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
 			}
