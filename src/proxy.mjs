@@ -5,6 +5,7 @@
 import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
+import { Duplex } from "node:stream";
 import { CertificateAuthority } from "./ca.mjs";
 import { RuleEngine, applyRewriteOps } from "./rules.mjs";
 import { Upstream } from "./upstream.mjs";
@@ -132,12 +133,10 @@ export class LegyProxy {
 			return;
 		}
 		socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-		if (head?.length) socket.unshift(head);
-		this.#terminateTls(socket, host, port);
+		this.#terminateTls(socket, host, port, head?.length ? head : null);
 	}
 
 	#tlsDirect(socket) {
-		socket.pause();
 		if (!this.#allowed(socket.remoteAddress)) {
 			socket.destroy();
 			return;
@@ -150,6 +149,7 @@ export class LegyProxy {
 			const sni = parseSni(buffer);
 			if (sni === undefined && buffer.length < 16384) return; // need more
 			socket.removeListener("data", onData);
+			socket.pause();
 			const host = sni ?? "unknown";
 			const hostRule = this.rules.decideHost(host);
 			const pinningFallback = (this.tunnelHosts.get(host) ?? 0) > Date.now();
@@ -170,16 +170,19 @@ export class LegyProxy {
 				}
 				return;
 			}
-			socket.unshift(buffer);
-			this.#terminateTls(socket, host, 443);
+			this.#terminateTls(socket, host, 443, buffer);
 		};
 		socket.on("data", onData);
 		socket.on("error", () => {});
 	}
 
-	#terminateTls(socket, host, port) {
+	#terminateTls(socket, host, port, initial = null) {
 		const leaf = this.ca.leafFor(host);
-		const tlsSocket = new tls.TLSSocket(socket, {
+		// TLSSocket does not consume data already unshifted into the raw
+		// socket, so peeked bytes (ClientHello / CONNECT head) are fed
+		// through a wrapping Duplex that replays them first.
+		const transport = initial ? new ReplayDuplex(socket, initial) : socket;
+		const tlsSocket = new tls.TLSSocket(transport, {
 			isServer: true,
 			cert: leaf.certPem,
 			key: leaf.keyPem,
@@ -195,20 +198,27 @@ export class LegyProxy {
 		});
 		tlsSocket.__legyHost = host;
 		tlsSocket.__legyPort = port;
+		const connectedAt = Date.now();
+		let fallbackMarked = false;
+		const markFallback = (reason) => {
+			if (fallbackMarked || tlsSocket.__legySawRequest) return;
+			fallbackMarked = true;
+			this.tunnelHosts.set(host, Date.now() + 10 * 60_000);
+			this.flowLog.record({
+				host, method: "TLS", action: "tunnel-fallback", note: reason,
+			});
+		};
 		tlsSocket.on("error", (err) => {
 			// In TLS 1.3 the server side "establishes" before the client
-			// rejects the certificate, so the signal is: error before any
-			// HTTP request arrived on this connection.
-			if (!tlsSocket.__legySawRequest) {
-				// Client rejected our certificate (pinning?) or aborted.
-				// Fall back to tunnel for this host for a while.
-				this.tunnelHosts.set(host, Date.now() + 10 * 60_000);
-				this.flowLog.record({
-					host, method: "TLS", action: "tunnel-fallback",
-					note: `TLS handshake failed before establishment: ${err.code ?? err.message}`,
-				});
-			}
+			// rejects the certificate, so the signal is: error/close
+			// before any HTTP request arrived on this connection.
+			markFallback(`TLS error before request: ${err.code ?? err.message}`);
 			tlsSocket.destroy();
+		});
+		tlsSocket.on("close", () => {
+			if (Date.now() - connectedAt < 5000) {
+				markFallback("TLS closed before request (pinning?)");
+			}
 		});
 		socket.resume();
 		this.httpCore.emit("connection", tlsSocket);
@@ -344,6 +354,8 @@ export class LegyProxy {
 			delete outHeaders["transfer-encoding"];
 		}
 		delete outHeaders["proxy-connection"];
+		delete outHeaders["connection"];
+		delete outHeaders["keep-alive"];
 
 		const upstreamReq =
 			target === "mock"
@@ -399,7 +411,14 @@ export class LegyProxy {
 
 		if (!bufferable) {
 			// Streaming passthrough (push, long-poll, OBS large bodies).
-			res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+			// Strip hop-by-hop headers; Node re-frames the body itself.
+			// Passing upstream transfer-encoding through writeHead makes
+			// keep-alive clients hang waiting for the final chunk.
+			const streamHeaders = { ...upstreamRes.headers };
+			delete streamHeaders["transfer-encoding"];
+			delete streamHeaders["connection"];
+			delete streamHeaders["keep-alive"];
+			res.writeHead(upstreamRes.statusCode, streamHeaders);
 			let bytes = 0;
 			upstreamRes.on("data", (c) => (bytes += c.length));
 			await pipe(upstreamRes, res);
@@ -654,3 +673,34 @@ export function parseSni(buffer) {
 }
 
 export { maskHeaders };
+
+
+/** Duplex wrapping a socket, replaying peeked bytes before live data. */
+class ReplayDuplex extends Duplex {
+	constructor(socket, initial) {
+		super();
+		this.socket = socket;
+		this.initial = initial;
+		socket.on("data", (chunk) => this.push(chunk));
+		socket.on("end", () => this.push(null));
+		socket.on("error", (err) => this.destroy(err));
+	}
+	_read() {
+		if (this.initial) {
+			const buf = this.initial;
+			this.initial = null;
+			this.push(buf);
+		}
+		this.socket.resume();
+	}
+	_write(chunk, _enc, cb) {
+		this.socket.write(chunk, cb);
+	}
+	_final(cb) {
+		this.socket.end(cb);
+	}
+	_destroy(err, cb) {
+		this.socket.destroy();
+		cb(err);
+	}
+}

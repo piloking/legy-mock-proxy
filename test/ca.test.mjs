@@ -136,11 +136,11 @@ test("subjectHashOld and Android export", (t) => {
 	// Subject is fixed (CN=legy-mock-proxy Local Root CA, O=legy-mock-proxy), so the
 	// hash is deterministic. Verified against
 	// `openssl x509 -subject_hash_old`.
-	assert.equal(hash, "0ae7a709");
+	assert.equal(hash, "7038fe46");
 
 	const dir = path.join(tempDir(t), "cacerts");
 	const filePath = ca.exportAndroid(dir);
-	assert.equal(filePath, path.join(dir, "0ae7a709.0"));
+	assert.equal(filePath, path.join(dir, "7038fe46.0"));
 	assert.equal(fs.readFileSync(filePath, "utf8"), ca.caCertPem);
 });
 

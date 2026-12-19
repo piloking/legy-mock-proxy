@@ -148,6 +148,14 @@ test("curl --cacert --proxy works (observe)", async (t) => {
 		`https://${HOST}/sn`,
 	]);
 	assert.equal(stdout, "400");
+	// TLS-direct ingress with a keep-alive client (curl default).
+	const direct = await execFileAsync("curl", [
+		"-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10",
+		"--cacert", caPath, "--noproxy", "*",
+		"--resolve", `${HOST}:${proxy.tlsPort}:127.0.0.1`,
+		`https://${HOST}:${proxy.tlsPort}/sn`,
+	]);
+	assert.equal(direct.stdout, "400");
 });
 
 test("partial mock: getProfile mocked, other RPC passthrough", async (t) => {
