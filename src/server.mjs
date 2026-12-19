@@ -161,6 +161,13 @@ const SQUARE_METHODS = new Set([
 	"destroyMessage",
 ]);
 const CHANNEL_METHODS = new Set(["issueChannelToken", "approveChannelAndIssueChannelToken"]);
+const SHOP_METHODS = new Set(["getOwnedProductSummaries", "getProductByVersion"]);
+// Mock owned sticker/emoji packages (shop service /TSHOP4).
+const SHOP_PACKAGES = [
+	{ id: "1", name: "モックスタンプ1", stickerStart: 1, stickerSize: 8 },
+	{ id: "2", name: "モックスタンプ2", stickerStart: 9, stickerSize: 8 },
+	{ id: "mock-emoji-1", name: "モックLINE絵文字", sticonIds: ["1", "2", "3", "4", "5", "6", "7", "8"] },
+];
 
 // Note channel ids (group note / square note).
 export const NOTE_CHANNEL_ID = "1655599932";
@@ -285,7 +292,7 @@ export class LegyMock {
 			certificates: new Set(),
 			operations: [],
 			revision: 1,
-			messageSeq: 2000000000000000000n,
+			messageSeq: 4000000000000000000n,
 			obsObjects: new Map(), // oid -> { data, contentType, params }
 			obsSeq: 0,
 			// E2EE: self keypair (keyId 1, issued via email keychain) plus
@@ -299,14 +306,32 @@ export class LegyMock {
 			forceRefreshArmed: this.options.forceRefreshOnce,
 			requestLog: [],
 			// Square event log (fetchMyEvents / FORWARD chat events) and
-			// note id sequences. Seed square messages become seed events;
-			// fetchMyEvents without a syncToken baselines past them.
+			// note id sequences. Seed membership becomes
+			// NOTIFIED_CREATE_SQUARE_MEMBER / _CHAT_MEMBER bootstrap
+			// events, then seed square messages become message events;
+			// fetchMyEvents without a syncToken replays from the start
+			// so clients can reconstruct joined Squares/SquareChats
+			// (getJoinedSquareChats does not work on the real server).
 			squareEvents: [],
 			squareEventSeq: 0,
 			noteSeq: 100,
 			noteCommentSeq: 100,
 			channelTokens: new Set(),
 		};
+		for (const sq of seed.squares) {
+			this.#pushSquareEvent({
+				type: 15, // NOTIFIED_CREATE_SQUARE_MEMBER
+				squareMid: sq.mid,
+				createdTime: Number(sq.createdAt),
+			});
+		}
+		for (const chat of seed.squareChats) {
+			this.#pushSquareEvent({
+				type: 16, // NOTIFIED_CREATE_SQUARE_CHAT_MEMBER
+				squareChatMid: chat.squareChatMid,
+				squareMid: chat.squareMid,
+			});
+		}
 		for (const m of seed.squareMessages) {
 			this.#pushSquareEvent({
 				type: this.#isSelfSquareMember(m.from) ? 1 : 0, // SEND / RECEIVE
@@ -479,7 +504,7 @@ export class LegyMock {
 		const event = {
 			seq,
 			createdTime: ev.createdTime ?? Date.now(),
-			squareMid: chat?.squareMid,
+			squareMid: ev.squareMid ?? chat?.squareMid,
 			senderDisplayName:
 				ev.senderDisplayName ??
 				(ev.message ? this.#squareMemberOf(ev.message.from)?.displayName : undefined),
@@ -967,6 +992,43 @@ export class LegyMock {
 					],
 				];
 				break;
+			case 15: { // NOTIFIED_CREATE_SQUARE_MEMBER -> payload fid 16
+				const sq = this.#squareOf(ev.squareMid);
+				const self = sq ? this.#selfSquareMember(sq.mid) : undefined;
+				payload = sq
+					? [
+							[
+								12,
+								16,
+								[
+									[12, 1, this.#squareFields(sq)],
+									[12, 2, this.#squareAuthorityFields(sq.mid)],
+									[12, 3, this.#squareStatusFields(sq)],
+									[12, 4, self ? this.#squareMemberFields(self) : undefined],
+								],
+							],
+						]
+					: [];
+				break;
+			}
+			case 16: { // NOTIFIED_CREATE_SQUARE_CHAT_MEMBER -> payload fid 17
+				const chat = this.#squareChatOf(ev.squareChatMid);
+				payload = chat
+					? [
+							[
+								12,
+								17,
+								[
+									[12, 1, this.#squareChatFields(chat)],
+									[12, 2, this.#squareChatStatusFields(chat)],
+									[12, 3, this.#squareChatMemberFields(chat)],
+									[10, 4, ev.createdTime],
+								],
+							],
+						]
+					: [];
+				break;
+			}
 			case 41: // MUTATE_MESSAGE -> fid 41 (react / edit reflection)
 				payload = [
 					[
@@ -1200,6 +1262,9 @@ export class LegyMock {
 		}
 		if (path === "/CH4" || CHANNEL_METHODS.has(name)) {
 			return this.#channelRpc(path, name, args, arg1);
+		}
+		if (path === "/TSHOP4" || SHOP_METHODS.has(name)) {
+			return this.#shopRpc(name, args);
 		}
 		return this.#talkRpc(path, name, args, arg1);
 	}
@@ -1651,6 +1716,50 @@ export class LegyMock {
 		}
 	}
 
+	// ---------- Shop RPC (/TSHOP4) ----------
+	/** @param {string} name @param {ThriftStruct} args @returns {RpcResult} */
+	#shopRpc(name, args) {
+		switch (name) {
+			case "getOwnedProductSummaries": {
+				// ProductSummaryList-shaped: 1 productList, 2 offset, 3 totalSize.
+				// ProductSummary fids: 1 id, 11 name, 21 latestVersion.
+				const summaries = SHOP_PACKAGES.map((pkg) => [
+					[11, 1, pkg.id],
+					[11, 11, pkg.name],
+					[10, 21, 1],
+				]);
+				return {
+					fields: [[12, 0, [
+						[15, 1, [12, summaries]],
+						[8, 2, 0],
+						[10, 3, summaries.length],
+					]]],
+				};
+			}
+			case "getProductByVersion": {
+				const productId = String(args?.[3] ?? "");
+				const pkg = SHOP_PACKAGES.find((p) => p.id === productId);
+				if (!pkg) return { exception: [1, "mock: PRODUCT_NOT_FOUND"] };
+				// Product: 1 id, 2 productVersion, 3 productDetails.
+				// StickerSummary: 1 stickerIdRanges [{1 start, 2 size}];
+				// emoji packages carry sticonIds (fid 1 list of string in
+				// the mock's SticonProperty-shaped struct).
+				const detail = pkg.sticonIds
+					? [[15, 1, [11, pkg.sticonIds]]]
+					: [[15, 1, [12, [[[10, 1, pkg.stickerStart], [8, 2, pkg.stickerSize]]]]]];
+				return {
+					fields: [[12, 0, [
+						[11, 1, pkg.id],
+						[10, 2, 1],
+						[12, 3, detail],
+					]]],
+				};
+			}
+			default:
+				return { exception: [1, `mock: shop method not implemented: ${name}`] };
+		}
+	}
+
 	// ---------- Square RPC (/SQ1) ----------
 	// Request structs arrive as arg1 (args[1] = the `request` field).
 	// Sync tokens are mock-shaped: "mock-sq-sync-<eventSeq>" for
@@ -1888,14 +1997,10 @@ export class LegyMock {
 			case "fetchMyEvents": {
 				const cursorToken = req[4] ?? req[2];
 				if (!cursorToken) {
-					// Baseline: no backlog replay; polling starts from now.
-					return {
-						fields: this.#fetchEventsFields({
-							events: [],
-							syncToken: `mock-sq-sync-${S.squareEventSeq}`,
-							continuationToken: undefined,
-						}),
-					};
+					// Bootstrap: replay from the first event so the client
+					// can reconstruct joined Squares/SquareChats from the
+					// NOTIFIED_CREATE_* events (continuationToken pages).
+					return { fields: this.#fetchEventsFields(this.#eventsAfter(0, req[3])) };
 				}
 				const cursor = this.#parseSyncSeq(cursorToken);
 				if (cursor === null) {

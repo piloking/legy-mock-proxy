@@ -59,7 +59,23 @@ export function seedMessages() {
 		...extra,
 	});
 	const [hana, ken, aoi, sho] = FRIENDS.map((f) => f.mid);
+	// History: 120 older messages in the 佐藤 花 chat so backward paging
+	// (getPreviousMessagesV2WithRequest) spans multiple 50-message pages.
+	const history = Array.from({ length: 120 }, (_, i) =>
+		msg(i % 2 ? SELF_MID : hana, i % 2 ? hana : SELF_MID, 0, `履歴メッセージ ${i + 1}`),
+	);
+	const flexBubble = (title, body, uri) => JSON.stringify({
+		type: "bubble",
+		body: { type: "box", layout: "vertical", contents: [
+			{ type: "text", text: title, weight: "bold", size: "lg" },
+			{ type: "text", text: body, wrap: true, margin: "md" },
+		] },
+		footer: { type: "box", layout: "vertical", contents: [
+			{ type: "button", style: "primary", action: { type: "uri", label: "開く", uri } },
+		] },
+	});
 	return [
+		...history,
 		// 1:1 with 佐藤 花
 		msg(hana, SELF_MID, 0, "おはよう！モックサーバーの表示確認だよ"),
 		msg(SELF_MID, hana, 0, "おはよう。legy mock から配信されてる", { readCount: 1 }),
@@ -88,6 +104,36 @@ export function seedMessages() {
 		msg(hana, GROUP_MID, 2, "グループトークのモックです"),
 		msg(ken, GROUP_MID, 2, "了解。E2EEメッセージも後で届くはず"),
 		msg(SELF_MID, GROUP_MID, 2, "表示確認よろしく", { readCount: 2 }),
+		msg(ken, GROUP_MID, 2, "@モック 自分 メンション確認です", {
+			contentMetadata: {
+				MENTION: JSON.stringify({ MENTIONEES: [{ S: "0", E: "7", M: SELF_MID }] }),
+			},
+		}),
+		msg(hana, GROUP_MID, 2, "ありがとう (emoji) また明日", {
+			contentMetadata: {
+				REPLACE: JSON.stringify({ sticon: { resources: [
+					{ S: 5, E: 12, productId: "mock-emoji-1", sticonId: "1", version: 1, resourceType: "STATIC" },
+				] } }),
+			},
+		}),
+		msg(aoi, GROUP_MID, 2, undefined, {
+			contentType: 22, // FLEX
+			contentMetadata: {
+				ALT_TEXT: "モックFlexのお知らせ",
+				FLEX_JSON: flexBubble("お知らせ", "Flex Message の表示確認用バブルです。", "https://example.com/"),
+			},
+		}),
+		msg(sho, GROUP_MID, 2, undefined, {
+			contentType: 22, // FLEX (malicious example: must not execute)
+			contentMetadata: {
+				ALT_TEXT: "悪意あるFlex（モック）",
+				FLEX_JSON: flexBubble(
+					"<script>window.__flexXss=1</script>",
+					"<img src=x onerror=window.__flexXss=2>",
+					"javascript:window.__flexXss=3",
+				),
+			},
+		}),
 		// unread from 田中 翔
 		msg(sho, SELF_MID, 0, "未読メッセージ1"),
 		msg(sho, SELF_MID, 0, "未読メッセージ2"),
@@ -213,13 +259,23 @@ function seedSquares() {
 		readBySelf: true,
 		...extra,
 	});
+	// History: 120 older messages in メイン雑談 for BACKWARD paging.
+	const squareHistory = Array.from({ length: 120 }, (_, i) =>
+		msg(i % 2 ? mid("p", 300) : mid("p", 301), SQUARE_CHAT_MID, `スクエア履歴 ${i + 1}`),
+	);
 	const squareMessages = [
+		...squareHistory,
 		// メイン雑談 (last message unread)
 		msg(mid("p", 301), SQUARE_CHAT_MID, "スクエアのメイン雑談です。よろしく！"),
 		msg(mid("p", 302), SQUARE_CHAT_MID, "Square mock の表示確認中"),
 		msg(mid("p", 300), SQUARE_CHAT_MID, "既読とリアクションの確認用メッセージ", {
 			readCount: 2,
 			reactions: [{ fromUserMid: mid("p", 301), atMillis: T0 + 3600000, reactionType: 3 }],
+		}),
+		msg(mid("p", 302), SQUARE_CHAT_MID, "@モック 自分 スクエアメンション確認", {
+			contentMetadata: {
+				MENTION: JSON.stringify({ MENTIONEES: [{ S: "0", E: "7", M: mid("p", 300) }] }),
+			},
 		}),
 		msg(mid("p", 303), SQUARE_CHAT_MID, "未読のスクエアメッセージです", { readBySelf: false }),
 		// 開発メモ

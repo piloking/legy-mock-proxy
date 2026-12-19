@@ -141,7 +141,7 @@
  * @property {number} seq mock event sequence (syncToken cursor)
  * @property {number} createdTime
  * @property {number} type
- * @property {string} squareChatMid
+ * @property {string} [squareChatMid]
  * @property {string} [squareMid]
  * @property {string} [messageId]
  * @property {MockMessage} [message] snapshot at event time

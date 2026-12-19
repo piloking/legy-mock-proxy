@@ -182,7 +182,10 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   `fetchSquareChatEvents`（BACKWARD履歴は syncToken カーソル
   `mock-sq-before-<messageId>`、FORWARDはイベントログ）、
   `fetchMyEvents`（syncToken/continuationToken/limit。syncTokenなしは
-  バックログを返さず現在位置を baseline として返す polling 用仕様）、
+  先頭から再生し、`NOTIFIED_CREATE_SQUARE_MEMBER` /
+  `NOTIFIED_CREATE_SQUARE_CHAT_MEMBER` から参加中Square/SquareChatを
+  再構成できる bootstrap 仕様。linejs-appは `getJoinedSquares` /
+  `getJoinedSquareChats` を呼ばない）、
   `sendMessage` / `markAsRead` / `reactToMessage` / `unsendMessage`
   （+ `getSquare` / `getSquareChat` / `getSquareMember` /
   `destroyMessage`）。seedは Square 2件（`s...`）、SquareChat 3件
@@ -215,6 +218,14 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   `{commentId, postId, authorMid, authorName, text, createdAt}`。
   seedはグループchatと SquareChat（メイン雑談）に各2件、コメント・
   いいね付き。Square noteの authorMid は squareMemberMid。
+- shop RPC `/TSHOP4`: `getOwnedProductSummaries` / `getProductByVersion`
+  （所有スタンプ2パッケージ+LINE絵文字1パッケージのseed。
+  結果構造体がlinejs-typesのthrift defに無いため数値fid形状。
+  **実サーバーのwire形状は未検証**）。
+- 履歴seed: Talk（佐藤 花）・Square（メイン雑談）に各120件の履歴+
+  メンション（MENTION）・replacee（REPLACE）・Flex（contentType 22、
+  悪意ある例含む）seed。Talkは `getPreviousMessagesV2WithRequest`、
+  Squareは `fetchSquareChatEvents` BACKWARDで全件遡れる。
 - compact送信 `/CA5`（平文）/ `/ECA5`（E2EE）。
 - OBS: `POST /obs/*` `/r/*` アップロード、`GET /r/talk/m/<id>` ダウンロード、
   スタンプ/画像プレースホルダ `GET /stickers/*`（1x1 PNG、`<img>` 用）。

@@ -12,6 +12,7 @@ import { readMessage, writeMessage } from "../src/thrift.mjs";
 import {
 	GROUP_MID,
 	SQUARE_CHAT_MID,
+	SQUARE2_MID,
 	SQUARE_MID,
 } from "../src/seed.mjs";
 
@@ -85,20 +86,52 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 		limit: 50,
 		direction: "BACKWARD",
 	});
-	assert.equal(hist.events.length, 4);
-	assert.deepEqual(
-		hist.events.map((ev) => eventMessage(ev).text),
-		[
-			"スクエアのメイン雑談です。よろしく！",
-			"Square mock の表示確認中",
-			"既読とリアクションの確認用メッセージ",
-			"未読のスクエアメッセージです",
-		],
+	// 120 history + 5 seed messages; limit 50 returns the latest page.
+	assert.equal(hist.events.length, 50);
+	const histTexts = hist.events.map((ev) => eventMessage(ev).text);
+	assert.equal(histTexts[histTexts.length - 1], "未読のスクエアメッセージです");
+	assert.match(histTexts[histTexts.length - 2], /スクエアメンション確認/);
+	const ownSeed = hist.events.find(
+		(ev) => eventMessage(ev).text === "既読とリアクションの確認用メッセージ",
 	);
-	assert.equal(hist.events[2].type, "SEND_MESSAGE");
-	assert.equal(eventMessage(hist.events[2]).from, selfMember.squareMemberMid);
-	assert.equal(eventMessage(hist.events[2]).readCount, 2);
-	assert.equal(eventMessage(hist.events[2]).reactions.length, 1);
+	assert.equal(ownSeed.type, "SEND_MESSAGE");
+	assert.equal(eventMessage(ownSeed).from, selfMember.squareMemberMid);
+	assert.equal(eventMessage(ownSeed).readCount, 2);
+	assert.equal(eventMessage(ownSeed).reactions.length, 1);
+	// Page BACKWARD to the very beginning: 125 messages total, then stop.
+	{
+		const seen = new Set();
+		let syncToken;
+		let pages = 0;
+		for (;;) {
+			const page = await sq.fetchSquareChatEvents({
+				squareChatMid: SQUARE_CHAT_MID,
+				limit: 50,
+				direction: "BACKWARD",
+				...(syncToken ? { syncToken } : {}),
+			});
+			for (const ev of page.events) {
+				const id = String(eventMessage(ev).id);
+				assert.ok(!seen.has(id), `duplicate ${id}`);
+				seen.add(id);
+			}
+			pages++;
+			assert.ok(pages < 10);
+			if (!page.syncToken || page.events.length === 0) break;
+			syncToken = page.syncToken;
+			if (seen.size >= 125) {
+				const tail = await sq.fetchSquareChatEvents({
+					squareChatMid: SQUARE_CHAT_MID,
+					limit: 50,
+					direction: "BACKWARD",
+					syncToken,
+				});
+				assert.equal(tail.events.length, 0);
+				break;
+			}
+		}
+		assert.equal(seen.size, 125);
+	}
 	const page1 = await sq.fetchSquareChatEvents({
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 2,
@@ -113,12 +146,35 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	});
 	assert.deepEqual(
 		page2.events.map((ev) => eventMessage(ev).text),
-		["スクエアのメイン雑談です。よろしく！", "Square mock の表示確認中"],
+		["Square mock の表示確認中", "既読とリアクションの確認用メッセージ"],
 	);
 
-	// fetchMyEvents baseline: no backlog, then new events only.
-	const baseline = await sq.fetchMyEvents({ limit: 100 });
-	assert.equal(baseline.events.length, 0);
+	// fetchMyEvents bootstrap: token-less call replays create events so
+	// joined Squares/SquareChats can be reconstructed without
+	// getJoinedSquareChats.
+	// Drain the bootstrap replay (seed history makes it multi-page).
+	let baseline = await sq.fetchMyEvents({ limit: 100 });
+	const baselineEvents = [...baseline.events];
+	while (baseline.continuationToken) {
+		baseline = await sq.fetchMyEvents({
+			limit: 100,
+			syncToken: baseline.continuationToken,
+		});
+		baselineEvents.push(...baseline.events);
+	}
+	baseline = { ...baseline, events: baselineEvents };
+	const createdSquares = baseline.events
+		.map((ev) => ev.payload?.notifiedCreateSquareMember?.square)
+		.filter(Boolean);
+	assert.deepEqual(createdSquares.map((s) => s.mid).sort(), [SQUARE_MID, SQUARE2_MID].sort());
+	const createdChats = baseline.events
+		.map((ev) => ev.payload?.notifiedCreateSquareChatMember)
+		.filter(Boolean);
+	assert.equal(createdChats.length, 3);
+	const mainCreated = createdChats.find((p) => p.chat.squareChatMid === SQUARE_CHAT_MID);
+	assert.equal(mainCreated.chat.name, "メイン雑談");
+	assert.equal(mainCreated.chatStatus.otherStatus.unreadMessageCount, 1);
+	assert.equal(mainCreated.chatMember.squareMemberMid, selfMember.squareMemberMid);
 	assert.match(baseline.syncToken, /^mock-sq-sync-\d+$/);
 
 	const sent = await sq.sendMessage({ squareChatMid: SQUARE_CHAT_MID, text: "スクエア送信テスト" });
@@ -151,7 +207,7 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 		limit: 50,
 		direction: "BACKWARD",
 	});
-	const reacted = hist2.events.map(eventMessage).find((m) => m.id === sentMsg.id);
+	const reacted = hist2.events.map(eventMessage).find((m) => String(m.id) === String(sentMsg.id));
 	assert.equal(reacted.reactions.length, 1);
 	assert.equal(reacted.reactions[0].fromUserMid, selfMember.squareMemberMid);
 
