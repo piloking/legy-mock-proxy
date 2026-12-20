@@ -312,16 +312,15 @@ function seedSquares() {
 function seedNotes() {
 	const [hana, ken] = FRIENDS;
 	/**
-	 * @param {number} n @param {string} chatMid @param {string} title
-	 * @param {string} body @param {string} authorMid @param {string} authorName
+	 * @param {number} n @param {string} chatMid @param {string} text
+	 * @param {string} authorMid @param {string} authorName
 	 * @param {Partial<import("./types.mjs").MockNote>} [extra]
 	 * @returns {import("./types.mjs").MockNote}
 	 */
-	const note = (n, chatMid, title, body, authorMid, authorName, extra = {}) => ({
+	const note = (n, chatMid, text, authorMid, authorName, extra = {}) => ({
 		postId: `mock-note-${n}`,
 		chatMid,
-		title,
-		body,
+		text,
 		authorMid,
 		authorName,
 		createdAt: T0 + n * 3600000,
@@ -344,19 +343,19 @@ function seedNotes() {
 		createdAt: T0 + n * 1800000,
 	});
 	return [
-		note(1, GROUP_MID, "グループノートのサンプル", "グループnoteの表示確認用本文です。", hana.mid, hana.displayName, {
+		note(1, GROUP_MID, "グループノートのサンプル\n\nグループnoteの表示確認用本文です。", hana.mid, hana.displayName, {
 			likedBy: [SELF_MID, ken.mid],
 			comments: [comment(1, "mock-note-1", SELF_MID, "モック 自分", "コメントのサンプルです")],
 		}),
-		note(2, GROUP_MID, "議事メモ（モック）", "決まったこと: note mock は REST JSON。", SELF_MID, "モック 自分", {
+		note(2, GROUP_MID, "議事メモ（モック）\n\n決まったこと: note mock は REST JSON。", SELF_MID, "モック 自分", {
 			likedBy: [hana.mid],
 			comments: [comment(2, "mock-note-2", ken.mid, ken.displayName, "了解です")],
 		}),
-		note(3, SQUARE_CHAT_MID, "スクエアノートのサンプル", "Square noteの表示確認用本文です。", mid("p", 301), hana.displayName, {
+		note(3, SQUARE_CHAT_MID, "スクエアノートのサンプル\n\nSquare noteの表示確認用本文です。", mid("p", 301), hana.displayName, {
 			likedBy: [SELF_MID],
 			comments: [comment(3, "mock-note-3", mid("p", 302), ken.displayName, "スクエア側コメント")],
 		}),
-		note(4, SQUARE_CHAT_MID, "お知らせ（モック）", "メイン雑談のノート2件目。", mid("p", 300), "モック 自分", {
+		note(4, SQUARE_CHAT_MID, "お知らせ（モック）\n\nメイン雑談のノート2件目。", mid("p", 300), "モック 自分", {
 			comments: [comment(4, "mock-note-4", mid("p", 301), hana.displayName, "確認しました")],
 		}),
 	];

@@ -2925,8 +2925,8 @@ export class LegyMock {
 		return {
 			postId: note.postId,
 			chatMid: note.chatMid,
-			title: note.title,
-			body: note.body,
+			title: "",
+			body: note.text,
 			authorMid: note.authorMid,
 			authorName: note.authorName,
 			createdAt: note.createdAt,
@@ -2950,8 +2950,8 @@ export class LegyMock {
 		};
 	}
 
-	/** vyline group-note post: { postInfo, contents }. The internal
-	 * title/body pair is rejoined into contents.text.
+	/** vyline group-note post: { postInfo, contents } with the note
+	 * text in contents.text (notes have no title).
 	 * @param {MockNote} note @returns {GroupNotePostDto} */
 	#groupNotePost(note) {
 		return {
@@ -2969,9 +2969,7 @@ export class LegyMock {
 				editableContents: ["ALL"],
 			},
 			contents: {
-				text: note.title && note.body
-					? `${note.title}\n\n${note.body}`
-					: note.title || note.body,
+				text: note.text,
 				textMeta: [],
 				sticonMetas: [],
 				contentsStyle: note.contentsStyle ?? "DEFAULT",
@@ -2992,20 +2990,6 @@ export class LegyMock {
 			createdTime: comment.createdAt,
 			authorMid: comment.authorMid,
 			authorName: comment.authorName,
-		};
-	}
-
-	/** Split vyline contents.text into the internal title/body pair:
-	 * first line is the title, the rest (minus one blank separator
-	 * line) is the body; a single line leaves the body empty.
-	 * @param {string} text @returns {{ title: string, body: string }} */
-	#splitNoteText(text) {
-		const nl = text.indexOf("\n");
-		if (nl === -1) return { title: text, body: "" };
-		const rest = text.slice(nl + 1);
-		return {
-			title: text.slice(0, nl),
-			body: rest.startsWith("\n") ? rest.slice(1) : rest,
 		};
 	}
 
@@ -3096,7 +3080,7 @@ export class LegyMock {
 				const note = {
 					postId: `mock-note-${++S.noteSeq}`,
 					chatMid: homeId,
-					...this.#splitNoteText(String(input.contents?.text ?? "")),
+					text: String(input.contents?.text ?? ""),
 					...this.#noteAuthorFor(homeId),
 					createdAt: now,
 					updatedAt: now,
@@ -3113,7 +3097,7 @@ export class LegyMock {
 				const note = findNote(input.postInfo?.postId);
 				if (!note) return fail(404, "post not found");
 				if (input.contents?.text !== undefined) {
-					Object.assign(note, this.#splitNoteText(String(input.contents.text)));
+					note.text = String(input.contents.text);
 				}
 				if (typeof input.contents?.contentsStyle === "string") {
 					note.contentsStyle = input.contents.contentsStyle;
@@ -3201,8 +3185,7 @@ export class LegyMock {
 				const note = {
 					postId: `mock-note-${++S.noteSeq}`,
 					chatMid,
-					title: title ?? "",
-					body: noteBody ?? "",
+					text: [title, noteBody].filter(Boolean).join("\n\n"),
 					...this.#noteAuthorFor(chatMid),
 					createdAt: now,
 					updatedAt: now,
@@ -3215,8 +3198,9 @@ export class LegyMock {
 			case "POST /api/v57/post/update.json": {
 				const note = findNote(postId);
 				if (!note) return fail(404, "post not found");
-				if (input.title !== undefined) note.title = input.title;
-				if (input.body !== undefined) note.body = input.body;
+				if (input.title !== undefined || input.body !== undefined) {
+					note.text = [input.title, input.body].filter(Boolean).join("\n\n");
+				}
 				note.updatedAt = Date.now();
 				return ok({ post: this.#noteDto(note) });
 			}

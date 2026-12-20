@@ -158,8 +158,7 @@
  * @typedef {object} MockNote
  * @property {string} postId
  * @property {string} chatMid group mid or squareChatMid
- * @property {string} title
- * @property {string} body
+ * @property {string} text note text only; notes have no title
  * @property {string} authorMid user mid (group) or squareMemberMid (square)
  * @property {string} authorName
  * @property {number} createdAt
@@ -185,8 +184,8 @@
  * @typedef {object} NoteDto
  * @property {string} postId
  * @property {string} chatMid
- * @property {string} title
- * @property {string} body
+ * @property {string} title always "" (title abolished; Square wire compat)
+ * @property {string} body the note text
  * @property {string} authorMid
  * @property {string} authorName
  * @property {number} createdAt

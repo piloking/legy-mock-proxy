@@ -241,7 +241,7 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   `comment/create.json` `{postId,text}` /
   `like/create.json`・`like/cancel.json` `{postId}`（POST。
   `post/comment/...`・`post/like/...` alias も可）。
-  Note形は `{postId, chatMid, title, body, authorMid, authorName,
+  Note形は `{postId, chatMid, title:"", body, authorMid, authorName,`（ノートにタイトル概念は無く、本文はbody。titleはSquare wire互換で常に空）
   createdAt, updatedAt, likeCount, likedByMe, commentCount}`、Comment形は
   `{commentId, postId, authorMid, authorName, text, createdAt}`。
   両側とも認証は `X-Line-ChannelToken: mock-channel-access-token-...`
