@@ -16,9 +16,23 @@ after(async () => {
 	await mock.close();
 });
 
+// OBS requires an encrypted access token in x-line-access (the normal
+// auth token gets 401, as with the official clients). Current linejs
+// base.obs still sends the normal token, so tests rewrite the header
+// for /r/* and /obs/* once a token has been issued (see obs.test.mjs).
+const obsToken = { current: null };
+const obsFetch = async (input, init) => {
+	const request = new Request(input, init);
+	const path = new URL(request.url).pathname.replace(/\/{2,}/g, "/");
+	if (obsToken.current && (path.startsWith("/r/") || path.startsWith("/obs/"))) {
+		request.headers.set("x-line-access", obsToken.current);
+	}
+	return fetch(request);
+};
+
 const init = (extra = {}) => ({
 	endpoint: "legy-mock-proxy.local",
-	fetch: createMockFetch(mock.baseUrl),
+	fetch: createMockFetch(mock.baseUrl, { fetch: obsFetch }),
 	// Token V3 + legy auto would encrypt to LINE's hardcoded key; the mock
 	// cannot decrypt that. Plain RPC, or createMockFetch with the mock
 	// public key for the /enc path (see the /enc test).
@@ -194,18 +208,27 @@ test("OBS upload/download and sticker image", async () => {
 		{ onReceiveQRUrl: () => {}, onPincodeRequest: () => {} },
 		{ device: "IOSIPAD", ...init() },
 	);
-	const up = await client.base.obs.uploadObjectForService({
-		data: new Blob(["hello obs"]),
-		oType: "file",
-		obsPath: "talk/m/reqseq",
-		filename: "hello.txt",
-	});
-	assert.match(up.objId, /^\d+$/);
-	const down = await client.base.obs.downloadObjectForService({
-		obsPath: "talk/m",
-		oid: up.objId,
-	});
-	assert.equal(await down.text(), "hello obs");
+	// "<ttlSeconds>\x1e<token>" real format; OBS_GENERAL for OBS.
+	const raw = await client.base.talk.acquireEncryptedAccessToken({ featureType: "OBS_GENERAL" });
+	const [ttl, token] = raw.split("\x1e");
+	assert.equal(ttl, "3600");
+	obsToken.current = token;
+	try {
+		const up = await client.base.obs.uploadObjectForService({
+			data: new Blob(["hello obs"]),
+			oType: "file",
+			obsPath: "talk/m/reqseq",
+			filename: "hello.txt",
+		});
+		assert.match(up.objId, /^\d+$/);
+		const down = await client.base.obs.downloadObjectForService({
+			obsPath: "talk/m",
+			oid: up.objId,
+		});
+		assert.equal(await down.text(), "hello obs");
+	} finally {
+		obsToken.current = null;
+	}
 
 	const sticker = await fetch(mock.baseUrl + "/stickers/1/1.png");
 	assert.equal(sticker.status, 200);

@@ -14,7 +14,12 @@
 //   real server; GET /sn and GET /ext/note/nt keep the measured error
 //   pages.
 // - /enc speaks the LEGY encrypted transport with a mock RSA keypair.
-// - /obs/* and /r/* mock OBS upload/download; /stickers/* serves sticker
+// - /obs/* and /r/* mock OBS upload/download, gated like the official
+//   clients: x-line-channeltoken (channel-token route) or an issued,
+//   unexpired encrypted access token in x-line-access (OBS_GENERAL;
+//   OBS_VIDEO via Cookie: la= on playback.obs). The normal auth token
+//   is rejected with 401. Seed objects are the one exemption (direct
+//   <img> fetch cannot attach headers). /stickers/* serves sticker
 //   placeholder images for <img> tags.
 // - No CORS headers anywhere: same-origin access is the point. Admin APIs
 //   under /__mock__/ are the only JSON endpoints.
@@ -104,7 +109,20 @@ import {
  *   noteCommentSeq: number,
  *   channelTokens: Set<string>,
  *   liffShares: any[],
+ *   encryptedAccessTokens: Map<string, EncryptedAccessTokenEntry>,
+ *   encryptedAccessTokenIssueCount: number,
+ *   encryptedAccessTokenTtlSeconds: number,
  * }} MockState
+ */
+
+/**
+ * Issued encrypted access token (OBS-only, purpose-bound, expiring).
+ * featureType: 1 OBS_VIDEO / 2 OBS_GENERAL / 3 OBS_RINGBACK_TONE.
+ * @typedef {object} EncryptedAccessTokenEntry
+ * @property {number} featureType
+ * @property {number} issuedAt epoch ms
+ * @property {number} ttlSeconds
+ * @property {boolean} revoked
  */
 
 /** @typedef {(status: number, data: Buffer | string, headers?: Record<string, string>) => void} SendFn */
@@ -199,6 +217,18 @@ const SHOP_PACKAGES = [
 // Note channel ids (group note / square note).
 export const NOTE_CHANNEL_ID = "1655599932";
 export const SQUARE_NOTE_CHANNEL_ID = "1657618623";
+
+// Encrypted access token (acquireEncryptedAccessToken, /S4): the real
+// response is "<ttlSeconds>\x1e<token>"; OBS accepts the token in
+// x-line-access instead of the normal auth token. Default ttl is a
+// guess (real value is server-chosen); admin API can shorten it.
+export const DEFAULT_ENCRYPTED_ACCESS_TOKEN_TTL_SECONDS = 3600;
+const OBS_FEATURE_VIDEO = 1;
+const OBS_FEATURE_GENERAL = 2;
+// Seed OBS objects exempt from OBS auth on download: seed images are
+// fetched directly by <img> tags in client QA, which cannot attach
+// x-line-access. Everything uploaded at runtime requires auth.
+const SEED_OBS_OIDS = new Set(["mock-image-1", "mock-square-image-1", "mock-file-1"]);
 
 let tokenCounter = 0;
 /** @param {MockState} state @param {"v3" | "legacy"} kind
@@ -345,6 +375,9 @@ export class LegyMock {
 			noteCommentSeq: 100,
 			channelTokens: new Set(),
 			liffShares: [], // LIFF sendMessages/share mock records
+			encryptedAccessTokens: new Map(), // token -> entry (never logged)
+			encryptedAccessTokenIssueCount: 0,
+			encryptedAccessTokenTtlSeconds: DEFAULT_ENCRYPTED_ACCESS_TOKEN_TTL_SECONDS,
 		};
 		for (const sq of seed.squares) {
 			this.#pushSquareEvent({
@@ -1700,8 +1733,26 @@ export class LegyMock {
 			}
 			case "getLastOpRevision":
 				return { fields: [[10, 0, S.revision]] };
-			case "acquireEncryptedAccessToken":
-				return { fields: [[11, 0, `mock-encrypted-access-${randomBytes(6).toString("hex")}`]] };
+			case "acquireEncryptedAccessToken": {
+				// args { 2: featureType } (1 OBS_VIDEO / 2 OBS_GENERAL /
+				// 3 OBS_RINGBACK_TONE). Real response format, as parsed by
+				// the official clients: "<ttlSeconds>\x1e<token>".
+				const featureType = Number(args?.[2]);
+				if (![1, 2, 3].includes(featureType)) {
+					return { exception: [5, `mock: invalid featureType ${String(args?.[2])}`] };
+				}
+				const ttlSeconds = S.encryptedAccessTokenTtlSeconds;
+				const token = `mock-encrypted-access-${featureType}-${randomBytes(12).toString("hex")}`;
+				S.encryptedAccessTokens.set(token, {
+					featureType,
+					issuedAt: Date.now(),
+					ttlSeconds,
+					revoked: false,
+				});
+				S.encryptedAccessTokenIssueCount++;
+				this.#log({ encryptedAccessTokenIssued: featureType, ttlSeconds });
+				return { fields: [[11, 0, `${ttlSeconds}\x1e${token}`]] };
+			}
 
 			// ----- E2EE keys -----
 			case "getE2EEPublicKeys":
@@ -2541,6 +2592,48 @@ export class LegyMock {
 	}
 
 	/**
+	 * OBS auth, mirroring the official clients (they never put the
+	 * normal auth token on OBS):
+	 * - x-line-channeltoken present: channel-token route (myhome etc.);
+	 *   the mock channel-token form is required and x-line-access is
+	 *   ignored, as the official clients do not attach both.
+	 * - otherwise x-line-access must be an issued, unrevoked,
+	 *   unexpired encrypted access token for the purpose: OBS_GENERAL
+	 *   for upload/download, OBS_VIDEO for playback.obs (which also
+	 *   accepts the token as Cookie: la=, the Android video route).
+	 * Token values are never logged.
+	 * @param {import("node:http").IncomingMessage} req @param {string} path
+	 * @returns {{ ok: boolean, kind?: "channel" | "encrypted", reason?: string }}
+	 */
+	#obsAuth(req, path) {
+		const channelToken = headerValue(req.headers["x-line-channeltoken"]);
+		if (channelToken !== undefined) {
+			return /^mock-channel-(obs-)?token-.+$/.test(channelToken)
+				? { ok: true, kind: "channel" }
+				: { ok: false, reason: "invalid channel token" };
+		}
+		const playback = path.includes("playback.obs");
+		let token = headerValue(req.headers["x-line-access"]);
+		if (!token && playback) {
+			const cookie = headerValue(req.headers.cookie) ?? "";
+			token = cookie.split(";").map((part) => part.trim())
+				.find((part) => part.startsWith("la="))?.slice(3);
+		}
+		if (!token) return { ok: false, reason: "missing encrypted access token" };
+		const entry = this.state.encryptedAccessTokens.get(token);
+		if (!entry) return { ok: false, reason: "not an issued encrypted access token" };
+		if (entry.revoked) return { ok: false, reason: "encrypted access token revoked" };
+		if (entry.issuedAt + entry.ttlSeconds * 1000 <= Date.now()) {
+			return { ok: false, reason: "encrypted access token expired" };
+		}
+		const required = playback ? OBS_FEATURE_VIDEO : OBS_FEATURE_GENERAL;
+		if (entry.featureType !== required) {
+			return { ok: false, reason: `encrypted access token featureType ${entry.featureType} not allowed here` };
+		}
+		return { ok: true, kind: "encrypted" };
+	}
+
+	/**
 	 * OBS upload mock. Covers the shapes linejs produces:
 	 * - POST /r/{talk,g2}/m/reqseq (X-Obs-Params tomid/type/name):
 	 *   plain media; the server creates the message (Square / Talk).
@@ -2554,6 +2647,11 @@ export class LegyMock {
 	 * @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send
 	 */
 	#obsUpload(req, path, body, send) {
+		const auth = this.#obsAuth(req, path);
+		if (!auth.ok) {
+			this.#log({ obsUploadAuthFailed: path, reason: auth.reason });
+			return send(401, "");
+		}
 		let params = {};
 		try {
 			params = JSON.parse(Buffer.from(headerValue(req.headers["x-obs-params"]) ?? "", "base64").toString());
@@ -2585,7 +2683,7 @@ export class LegyMock {
 			}
 		}
 		const hash = createHash("sha256").update(body).digest("hex");
-		this.#log({ obsUpload: path, oid, size: body.length, type: params.type });
+		this.#log({ obsUpload: path, oid, size: body.length, type: params.type, auth: auth.kind });
 		return send(200, "", { "x-obs-oid": oid, "x-obs-hash": hash });
 	}
 
@@ -2669,6 +2767,7 @@ export class LegyMock {
 	 * - GET /r/talk/{emi,emv,ema,emf}/<oid> (E2EE ciphertext, opaque here)
 	 * - GET /obs/<...>/<oid>, /r/<...>/<oid>
 	 * Range requests get 206 partial content; HEAD returns headers only.
+	 * Auth per #obsAuth (seed objects exempt).
 	 * @param {import("node:http").IncomingMessage} req @param {string} path
 	 * @param {SendFn} send @param {SendJsonFn} sendJson @param {boolean} [headOnly]
 	 */
@@ -2686,21 +2785,29 @@ export class LegyMock {
 			} else {
 				obj = this.state.obsObjects.get(oid);
 			}
-			if (!obj) return send(404, "");
-			if (parts[4] === "object_info.obs") {
-				return sendJson(200, {
-					oid,
-					svc: parts[1],
-					size: obj.data.length,
-					name: obj.params?.name ?? "mock",
-					mime: obj.contentType,
-					ctime: new Date().toISOString(),
-				});
-			}
 		} else {
 			oid = parts[parts.length - 1];
 			obj = this.state.obsObjects.get(oid);
-			if (!obj) return send(404, "");
+		}
+		// Auth before existence (401, not 404, for unauthenticated
+		// probes); seed objects are exempt for direct <img> fetch.
+		if (!SEED_OBS_OIDS.has(oid)) {
+			const auth = this.#obsAuth(req, path);
+			if (!auth.ok) {
+				this.#log({ obsDownloadAuthFailed: path, reason: auth.reason });
+				return send(401, "");
+			}
+		}
+		if (!obj) return send(404, "");
+		if (parts[4] === "object_info.obs") {
+			return sendJson(200, {
+				oid,
+				svc: parts[1],
+				size: obj.data.length,
+				name: obj.params?.name ?? "mock",
+				mime: obj.contentType,
+				ctime: new Date().toISOString(),
+			});
 		}
 		const range = headerValue(req.headers.range);
 		const match = range?.match(/^bytes=(\d*)-(\d*)$/);
@@ -2926,6 +3033,13 @@ export class LegyMock {
 				revision: S.revision,
 				operations: S.operations.length,
 				liffShares: S.liffShares,
+				// Summary only: token values are never exposed.
+				encryptedAccessTokens: {
+					ttlSeconds: S.encryptedAccessTokenTtlSeconds,
+					issueCount: S.encryptedAccessTokenIssueCount,
+					activeCount: [...S.encryptedAccessTokens.values()]
+						.filter((e) => !e.revoked && e.issuedAt + e.ttlSeconds * 1000 > Date.now()).length,
+				},
 				obsObjects: [...S.obsObjects.entries()].map(([oid, o]) => ({ oid, size: o.data.length, params: o.params, path: o.path })),
 			});
 		}
@@ -2971,6 +3085,59 @@ export class LegyMock {
 		if (req.method === "POST" && path === "/__mock__/force-refresh") {
 			S.forceRefreshArmed = true;
 			return sendJson(200, { ok: true });
+		}
+		// Encrypted access token verification hooks. Token values are
+		// never returned; entries are described by purpose and timing.
+		if (req.method === "GET" && path === "/__mock__/encrypted-access-tokens") {
+			const now = Date.now();
+			return sendJson(200, {
+				ttlSeconds: S.encryptedAccessTokenTtlSeconds,
+				issueCount: S.encryptedAccessTokenIssueCount,
+				issued: [...S.encryptedAccessTokens.values()].map((e) => ({
+					featureType: e.featureType,
+					issuedAt: e.issuedAt,
+					ttlSeconds: e.ttlSeconds,
+					revoked: e.revoked,
+					expired: e.issuedAt + e.ttlSeconds * 1000 <= now,
+				})),
+			});
+		}
+		if (req.method === "POST" && path === "/__mock__/encrypted-access-token-ttl") {
+			// { ttlSeconds } for subsequent issues; 0 issues already-expired
+			// tokens, null restores the default.
+			let input = {};
+			try {
+				input = JSON.parse(body.toString() || "{}");
+			} catch {
+				return sendJson(400, { ok: false, error: "invalid JSON body" });
+			}
+			if (input.ttlSeconds === null) {
+				S.encryptedAccessTokenTtlSeconds = DEFAULT_ENCRYPTED_ACCESS_TOKEN_TTL_SECONDS;
+			} else if (Number.isInteger(input.ttlSeconds) && input.ttlSeconds >= 0) {
+				S.encryptedAccessTokenTtlSeconds = input.ttlSeconds;
+			} else {
+				return sendJson(400, { ok: false, error: "ttlSeconds must be a non-negative integer or null" });
+			}
+			return sendJson(200, { ok: true, ttlSeconds: S.encryptedAccessTokenTtlSeconds });
+		}
+		if (req.method === "POST" && path === "/__mock__/revoke-encrypted-access-tokens") {
+			// { featureType? }: revoke issued tokens (all, or one purpose)
+			// so clients hit OBS 401 and must re-issue and retry.
+			let input = {};
+			try {
+				input = JSON.parse(body.toString() || "{}");
+			} catch {
+				return sendJson(400, { ok: false, error: "invalid JSON body" });
+			}
+			let revoked = 0;
+			for (const entry of S.encryptedAccessTokens.values()) {
+				if (input.featureType !== undefined && entry.featureType !== input.featureType) continue;
+				if (!entry.revoked) {
+					entry.revoked = true;
+					revoked++;
+				}
+			}
+			return sendJson(200, { ok: true, revoked });
 		}
 		return sendJson(404, { ok: false, error: "unknown admin endpoint" });
 	}

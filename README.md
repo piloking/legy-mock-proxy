@@ -235,6 +235,22 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   `GET /r/talk/{emi,emv,ema,emf}/<oid>` ダウンロード
   （Range 206 / HEAD対応）。スタンプ/画像プレースホルダ
   `GET /stickers/*`（1x1 PNG、`<img>` 用）。
+- encrypted access token: Talk RPC `acquireEncryptedAccessToken`
+  （`/S4`、引数 `featureType`: 1=`OBS_VIDEO` / 2=`OBS_GENERAL` /
+  3=`OBS_RINGBACK_TONE`）が実形式 `<ttlSeconds>\x1e<token>` で発行
+  （既定ttl 3600秒、トークンは `mock-encrypted-access-<featureType>-<hex>`）。
+  OBS（`/obs/*`・`/r/*` のupload/download）は公式クライアント同様、
+  通常authTokenを401で拒否する。認証は二択:
+  `x-line-channeltoken: mock-channel-token-...`（channel token経路。
+  ある場合はそちらだけを検証し `x-line-access` は無視）か、
+  `x-line-access: <発行済み・未失効・期限内のencrypted token>`
+  （通常経路は `OBS_GENERAL`、 `playback.obs` は `OBS_VIDEO` で
+  `Cookie: la=<token>` も可）。未発行・失効・期限切れ・用途違いは401。
+  例外はseedオブジェクト（`mock-image-1` / `mock-square-image-1` /
+  `mock-file-1`）のダウンロードのみで、`<img>` 直接取得（ヘッダを
+  付けられない）でのseed画像表示QAのため認証不要にしている。
+  実行時アップロード分は全て認証必須。トークン実値はログ・admin API
+  ともに出力しない。
 - LIFF: `/LIFF1` issueLiffView mock（view.url=`/liff-app/<liffId>`、
   mockトークン群・scopes。`mock-consent-required` は
   CONSENT_REQUIRED例外）、テストLIFFページ `/liff-app/<liffId>`
@@ -268,6 +284,17 @@ POST /__mock__/inject-square-read { from?, to?, messageId? }
                                 messageId省略時は最新メッセージまで。
                                 対象メッセージの readCount も増える）
 POST /__mock__/force-refresh    次の/S4で MUST_REFRESH_V3_TOKEN を1回返す
+GET  /__mock__/encrypted-access-tokens
+                                { ttlSeconds, issueCount, issued[] }
+                                （issuedは featureType/issuedAt/ttlSeconds/
+                                revoked/expired のみ、トークン値は出さない。
+                                stateにも要約 ttlSeconds/issueCount/
+                                activeCount が入る）
+POST /__mock__/encrypted-access-token-ttl { ttlSeconds }
+                                以後の発行ttlを変更（0=即期限切れ発行、
+                                null=既定3600へ戻す）
+POST /__mock__/revoke-encrypted-access-tokens { featureType? }
+                                発行済みを失効（OBS 401→再発行リトライ検証用）
 ```
 
 Node から linejs で接続する例（テスト参照）:
