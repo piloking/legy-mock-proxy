@@ -235,6 +235,13 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   `GET /r/talk/{emi,emv,ema,emf}/<oid>` ダウンロード
   （Range 206 / HEAD対応）。スタンプ/画像プレースホルダ
   `GET /stickers/*`（1x1 PNG、`<img>` 用）。
+- LIFF: `/LIFF1` issueLiffView mock（view.url=`/liff-app/<liffId>`、
+  mockトークン群・scopes。`mock-consent-required` は
+  CONSENT_REQUIRED例外）、テストLIFFページ `/liff-app/<liffId>`
+  （hashトークン読取・getProfile/sendMessages fetch・
+  window._liffブリッジ呼び出し）、api.line.me代替
+  `/mock-api/v2/profile`・`/mock-api/message/v3/share`
+  （Bearer mockトークン必須、送信はadmin stateのliffSharesに記録）。
 - mockログイン情報: QR PIN `123456` /
   email `mock@example.invalid` + `mock-password`（pincode `114514`）。
   tokenは `mock-legacy-token-...` / JWT `alg:none` + `mock:true` で

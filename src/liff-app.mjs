@@ -1,0 +1,83 @@
+// Minimal LIFF test app page served at /liff-app/<liffId>.
+// Simulates what the real LIFF SDK does, without loading it:
+// - reads access_token/context_token/feature_token from the hash
+//   (in-client detection),
+// - getProfile / sendMessages as fetch to the mock api.line.me
+//   stand-in (/mock-api/...), Bearer access token,
+// - closeWindow / openWindow / iap via the window._liff bridge
+//   (postMessage(apiName, featureToken, callbackId, paramsJSON),
+//   answer arrives as a same-named event with detail={callbackId,...}).
+// Results are rendered as text so QA can assert them.
+export const LIFF_APP_HTML = `<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><title>モックLIFF</title></head>
+<body>
+<h1>モックLIFFアプリ</h1>
+<p id="status">init</p>
+<p id="profile"></p>
+<p id="result"></p>
+<button id="btn-profile" type="button">getProfile</button>
+<button id="btn-send" type="button">sendMessages</button>
+<button id="btn-iap" type="button">iap</button>
+<button id="btn-open" type="button">openWindow</button>
+<button id="btn-close" type="button">closeWindow</button>
+<script>
+const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+const accessToken = hash.get("access_token");
+const featureToken = hash.get("feature_token");
+const statusEl = document.getElementById("status");
+const profileEl = document.getElementById("profile");
+const resultEl = document.getElementById("result");
+statusEl.textContent = accessToken
+  ? "in-client (access_tokenあり) features=" + (window._liff ? window._liff.features.join(",") : "no-bridge")
+  : "external (access_tokenなし)";
+let seq = 0;
+function bridgeCall(apiName, params) {
+  return new Promise((resolve) => {
+    if (!window._liff) { resolve({ error: "no-bridge" }); return; }
+    const callbackId = "cb-" + (++seq);
+    const onEvent = (e) => {
+      if (e.detail && e.detail.callbackId === callbackId) {
+        window.removeEventListener(apiName, onEvent);
+        resolve(e.detail);
+      }
+    };
+    window.addEventListener(apiName, onEvent);
+    window._liff.postMessage(apiName, featureToken, callbackId, JSON.stringify(params || {}));
+    setTimeout(() => resolve({ error: "timeout" }), 15000);
+  });
+}
+async function getProfile() {
+  const res = await fetch("/mock-api/v2/profile", {
+    headers: { Authorization: "Bearer " + accessToken },
+  });
+  const data = await res.json();
+  profileEl.textContent = "profile: " + (data.displayName || JSON.stringify(data));
+  return data;
+}
+document.getElementById("btn-profile").onclick = () => void getProfile();
+document.getElementById("btn-send").onclick = async () => {
+  const res = await fetch("/mock-api/message/v3/share", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + accessToken,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ messages: [{ type: "text", text: "LIFFモック送信" }] }),
+  });
+  resultEl.textContent = "sendMessages status=" + res.status;
+};
+document.getElementById("btn-iap").onclick = async () => {
+  const r = await bridgeCall("iap.createPayment", {});
+  resultEl.textContent = "iap: " + JSON.stringify(r.error || r.data);
+};
+document.getElementById("btn-open").onclick = async () => {
+  const r = await bridgeCall("openWindow", { url: "https://example.com/", external: true });
+  resultEl.textContent = "openWindow: " + JSON.stringify(r.error || r.data);
+};
+document.getElementById("btn-close").onclick = async () => {
+  const r = await bridgeCall("closeWindow", {});
+  resultEl.textContent = "closeWindow: " + JSON.stringify(r.error || r.data);
+};
+if (accessToken) void getProfile();
+</script>
+</body></html>`;

@@ -37,6 +37,7 @@ import {
 } from "node:crypto";
 import { readMessage, writeMessage, writeStruct } from "./thrift.mjs";
 import { seedState, SELF_MID } from "./seed.mjs";
+import { LIFF_APP_HTML } from "./liff-app.mjs";
 import { encryptE2EETextV2, generateE2EEKeyPair } from "./e2ee.mjs";
 import {
 	decryptLegyRequest,
@@ -102,6 +103,7 @@ import {
  *   noteSeq: number,
  *   noteCommentSeq: number,
  *   channelTokens: Set<string>,
+ *   liffShares: any[],
  * }} MockState
  */
 
@@ -342,6 +344,7 @@ export class LegyMock {
 			noteSeq: 100,
 			noteCommentSeq: 100,
 			channelTokens: new Set(),
+			liffShares: [], // LIFF sendMessages/share mock records
 		};
 		for (const sq of seed.squares) {
 			this.#pushSquareEvent({
@@ -1297,7 +1300,54 @@ export class LegyMock {
 		if (path === "/TSHOP4" || SHOP_METHODS.has(name)) {
 			return this.#shopRpc(name, args);
 		}
+		if (path === "/LIFF1" || name === "issueLiffView") {
+			return this.#liffRpc(name, args, arg1);
+		}
 		return this.#talkRpc(path, name, args, arg1);
+	}
+
+	/** LIFF /LIFF1 mock: issueLiffView only. Tokens are recognizably mock.
+	 * @param {string} name @param {any} args @param {any} arg1 @returns {RpcResult} */
+	#liffRpc(name, args, arg1) {
+		if (name !== "issueLiffView") {
+			return { exception: [1, `mock: liff method not implemented: ${name}`] };
+		}
+		const req = arg1 ?? {};
+		const liffId = String(req[1] ?? "mock-liff");
+		if (liffId === "mock-consent-required") {
+			// LiffException { 1: code=3 CONSENT_REQUIRED, 2: message,
+			// 3: payload { 3: consentRequired { 1: channelId, 2: consentUrl } } }
+			return {
+				exception: [3, "mock: CONSENT_REQUIRED"],
+				exceptionFields: [
+					[8, 1, 3],
+					[11, 2, "mock: CONSENT_REQUIRED"],
+					[12, 3, [[12, 3, [
+						[11, 1, "mock-channel"],
+						[11, 2, `${this.baseUrl ?? ""}/liff-consent`],
+					]]]],
+				],
+			};
+		}
+		const base = this.baseUrl ?? "http://127.0.0.1:8917";
+		return {
+			fields: [[12, 0, [
+				[12, 1, [ // view
+					[11, 1, "full"],
+					[11, 2, `${base}/liff-app/${encodeURIComponent(liffId)}`],
+					[11, 22, "モックLIFF"],
+				]],
+				[11, 2, "mock-liff-context-token"],
+				[11, 3, `mock-liff-access-${liffId}`],
+				[11, 4, "mock-liff-feature-token"],
+				[15, 5, [8, []]],
+				[11, 6, "mock-channel"],
+				[11, 7, "mock-liff-id-token"],
+				[15, 8, [11, ["profile", "chat_message.write"]]],
+				[10, 13, 3600],
+				[11, 15, liffId],
+			]]],
+		};
 	}
 
 	/** @param {string} name @param {ThriftStruct} req @returns {RpcResult} */
@@ -2238,6 +2288,11 @@ export class LegyMock {
 				return send(404, NOT_ALLOWED, { "content-type": "text/html" });
 			}
 			if (path === "/LF1") return this.#lf1(req, sendJson);
+			if (path.startsWith("/liff-app/")) return this.#liffAppPage(req, url, path, send);
+			if (path === "/liff-consent") {
+				return send(200, "<!doctype html><title>mock consent</title><p>モック同意画面</p>", { "content-type": "text/html" });
+			}
+			if (path === "/mock-api/v2/profile") return this.#liffApi(req, path, body, sendJson);
 			if (path === "/Q") return sendJson(200, { result: { verifier: "mock-q-verifier" } });
 			if (path.startsWith("/stickers/") || path.startsWith("/stickershop/") || path.startsWith("/mock/")) {
 				return send(200, PNG_1PX, { "content-type": "image/png" });
@@ -2256,6 +2311,7 @@ export class LegyMock {
 		}
 
 		if (req.method === "POST") {
+			if (path.startsWith("/mock-api/")) return this.#liffApi(req, path, body, sendJson);
 			if (path === "/enc") return this.#enc(req, body, send);
 			if (path === "/CA5" || path === "/ECA5") return this.#compactMessage(req, path, body, send);
 			if (path.startsWith("/obs/") || path.startsWith("/r/")) {
@@ -2270,6 +2326,38 @@ export class LegyMock {
 			return send(200, "");
 		}
 		return send(405, "");
+	}
+
+	/** Minimal LIFF test app page (simulates SDK calls; no real SDK). */
+	#liffAppPage(req, url, path, send) {
+		const headers = { "content-type": "text/html; charset=utf-8" };
+		if (url.searchParams.get("xfo") === "1") {
+			headers["x-frame-options"] = "DENY";
+			headers["content-security-policy"] = "frame-ancestors 'none'";
+		}
+		return send(200, LIFF_APP_HTML, headers);
+	}
+
+	/** api.line.me stand-in for the LIFF test page (same-origin fetch). */
+	#liffApi(req, path, body, sendJson) {
+		const auth = headerValue(req.headers.authorization) ?? "";
+		if (!auth.startsWith("Bearer mock-liff-access-")) {
+			return sendJson(401, { message: "mock: invalid LIFF access token" });
+		}
+		if (path === "/mock-api/v2/profile") {
+			return sendJson(200, {
+				userId: "u-mock-self",
+				displayName: "モック 自分",
+				statusMessage: "LIFF mock profile",
+			});
+		}
+		if (path === "/mock-api/message/v3/share") {
+			let parsed = {};
+			try { parsed = JSON.parse(body.toString("utf8") || "{}"); } catch { /* keep {} */ }
+			this.state.liffShares.push(parsed);
+			return sendJson(200, {});
+		}
+		return sendJson(404, { message: "mock: unknown LIFF api" });
 	}
 
 	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send @param {string} [authTokenOverride] */
@@ -2837,6 +2925,7 @@ export class LegyMock {
 				})),
 				revision: S.revision,
 				operations: S.operations.length,
+				liffShares: S.liffShares,
 				obsObjects: [...S.obsObjects.entries()].map(([oid, o]) => ({ oid, size: o.data.length, params: o.params, path: o.path })),
 			});
 		}

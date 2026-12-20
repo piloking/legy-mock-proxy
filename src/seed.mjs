@@ -80,6 +80,7 @@ export function seedMessages() {
 		msg(hana, SELF_MID, 0, "おはよう！モックサーバーの表示確認だよ"),
 		msg(SELF_MID, hana, 0, "おはよう。legy mock から配信されてる", { readCount: 1 }),
 		msg(hana, SELF_MID, 0, `リンク確認 https://example.com/path。line://nv/chat と line://ti/p/${ken} と line://au/q/secret`),
+		msg(hana, SELF_MID, 0, "LIFF確認 line://app/mock-liff-1 と https://liff.line.me/mock-liff-1"),
 		msg(hana, SELF_MID, 0, "スタンプも送るね"),
 		msg(hana, SELF_MID, 0, undefined, {
 			contentType: 7,
