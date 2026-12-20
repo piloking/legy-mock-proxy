@@ -451,8 +451,30 @@ export class LegyMock {
 	/** @param {Record<string, any>} entry */
 	#log(entry) {
 		this.state.requestLog.push({ at: Date.now(), ...entry });
-		if (this.state.requestLog.length > 500) this.state.requestLog.shift();
+		// Cap is generous: long QA sessions (reloads, blocked-RPC phases)
+		// count RPCs from this log, and truncation silently breaks counts.
+		if (this.state.requestLog.length > 5000) this.state.requestLog.shift();
 		if (this.options.log) console.log("[legy-mock-proxy]", JSON.stringify(entry));
+	}
+
+	/**
+	 * Argument summary merged into the requestLog RPC entry, for QA
+	 * assertions that need more than the method name (DB-cache QA:
+	 * fetchMyEvents must carry a syncToken after bootstrap;
+	 * getPreviousMessagesV2WithRequest per chat). Values only, never
+	 * tokens: syncToken presence is a boolean.
+	 * @param {string} name @param {any} args @returns {Record<string, any>}
+	 */
+	#rpcLogSummary(name, args) {
+		if (name === "fetchMyEvents") {
+			const req = args?.[1] ?? {};
+			return { hasSyncToken: Boolean(req[4] ?? req[2]) };
+		}
+		if (name === "getPreviousMessagesV2WithRequest") {
+			const req = args?.[2] ?? {};
+			return { chatMid: req[1], count: req[3] };
+		}
+		return {};
 	}
 
 	/** @returns {string} */
@@ -2560,7 +2582,7 @@ export class LegyMock {
 		}
 		const authToken = authTokenOverride ?? headerValue(req.headers["x-line-access"]);
 		const result = this.#rpc(path, parsed.name, parsed.data, authToken);
-		this.#log({ rpc: parsed.name, path, exception: result.exception?.[1] });
+		this.#log({ rpc: parsed.name, path, exception: result.exception?.[1], ...this.#rpcLogSummary(parsed.name, parsed.data) });
 		/** @type {NestedArray} */
 		const fields = result.exception
 			? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
@@ -2591,7 +2613,7 @@ export class LegyMock {
 			return send(400, "");
 		}
 		const result = this.#rpc(innerPath, parsed.name, parsed.data, decrypted.accessToken);
-		this.#log({ enc: innerPath, rpc: parsed.name, exception: result.exception?.[1] });
+		this.#log({ enc: innerPath, rpc: parsed.name, exception: result.exception?.[1], ...this.#rpcLogSummary(parsed.name, parsed.data) });
 		/** @type {NestedArray} */
 		const fields = result.exception
 			? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
