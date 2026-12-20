@@ -848,6 +848,7 @@ export class LegyMock {
 			[11, 1, sq.mid],
 			[11, 2, sq.name],
 			[11, 3, sq.welcomeMessage],
+			[11, 4, sq.profileImageObsHash],
 			[11, 5, sq.desc],
 			[2, 6, sq.searchable ?? true],
 			[8, 7, sq.type ?? 1], // SquareType.OPEN
@@ -887,6 +888,7 @@ export class LegyMock {
 			[11, 2, c.squareMid],
 			[8, 3, c.type ?? 1], // OPEN / SQUARE_DEFAULT
 			[11, 4, c.name],
+			[11, 5, c.chatImageObsHash],
 			[10, 6, c.squareChatRevision ?? 1],
 			[8, 7, c.maxMemberCount ?? 5000],
 			[8, 8, c.state ?? 0], // ALIVE

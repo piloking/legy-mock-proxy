@@ -192,6 +192,7 @@ function seedSquares() {
 		{
 			mid: SQUARE_MID,
 			name: "モック開発スクエア",
+			profileImageObsHash: "mock-square-icon-1",
 			welcomeMessage: "モック開発スクエアへようこそ",
 			desc: "legy-mock-proxy の Square 表示確認用スクエア",
 			searchable: true,
@@ -204,6 +205,7 @@ function seedSquares() {
 		{
 			mid: SQUARE2_MID,
 			name: "モック趣味スクエア",
+			profileImageObsHash: "mock-square-icon-2",
 			welcomeMessage: "",
 			desc: "趣味トーク用のモックスクエア",
 			searchable: true,
@@ -220,6 +222,7 @@ function seedSquares() {
 			squareMid: SQUARE_MID,
 			type: 4, // SQUARE_DEFAULT
 			name: "メイン雑談",
+			chatImageObsHash: "mock-square-chat-icon-1",
 			squareChatRevision: 1,
 			maxMemberCount: 5000,
 			state: 0, // ALIVE
@@ -231,6 +234,7 @@ function seedSquares() {
 			squareMid: SQUARE_MID,
 			type: 1, // OPEN
 			name: "開発メモ",
+			chatImageObsHash: "mock-square-chat-icon-2",
 			squareChatRevision: 1,
 			maxMemberCount: 5000,
 			state: 0,
