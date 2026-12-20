@@ -212,8 +212,8 @@ const CHANNEL_METHODS = new Set(["issueChannelToken", "approveChannelAndIssueCha
 const SHOP_METHODS = new Set(["getOwnedProductSummaries", "getProductByVersion", "createCombinationSticker", "canCreateCombinationSticker", "isStickerAvailableForCombinationSticker"]);
 // Mock owned sticker/emoji packages (shop service /TSHOP4).
 const SHOP_PACKAGES = [
-	{ id: "1", name: "モックスタンプ1", stickerStart: 1, stickerSize: 8 },
-	{ id: "2", name: "モックスタンプ2", stickerStart: 9, stickerSize: 8 },
+	{ id: "1", name: "モックスタンプ1", stickerStart: 1, stickerSize: 8, combinationUseType: 1 },
+	{ id: "2", name: "モックスタンプ2", stickerStart: 9, stickerSize: 8, combinationUseType: 2 },
 	{ id: "mock-emoji-1", name: "モックLINE絵文字", sticonIds: ["1", "2", "3", "4", "5", "6", "7", "8"] },
 ];
 
@@ -876,6 +876,7 @@ export class LegyMock {
 			[11, 1, m.squareMemberMid],
 			[11, 2, m.squareMid],
 			[11, 3, m.displayName],
+			[11, 4, m.profileImageObsHash],
 			[2, 5, m.ableToReceiveMessage ?? true],
 			[8, 7, m.membershipState ?? 2], // JOINED
 			[8, 8, m.role ?? 10], // MEMBER
@@ -1904,18 +1905,25 @@ export class LegyMock {
 				const productId = String(args?.[3] ?? "");
 				const pkg = SHOP_PACKAGES.find((p) => p.id === productId);
 				if (!pkg) return { exception: [1, "mock: PRODUCT_NOT_FOUND"] };
-				// Product: 1 id, 2 productVersion, 3 productDetails.
-				// StickerSummary: 1 stickerIdRanges [{1 start, 2 size}];
-				// emoji packages carry sticonIds (fid 1 list of string in
-				// the mock's SticonProperty-shaped struct).
-				const detail = pkg.sticonIds
-					? [[15, 1, [11, pkg.sticonIds]]]
-					: [[15, 1, [12, [[[10, 1, pkg.stickerStart], [8, 2, pkg.stickerSize]]]]]];
+				// Real ProductDetail shape (APK thrift 26.18.2): 1 id,
+				// 11 name, 21 latestVersion, 95 productProperty union
+				// {1 stickerProperty {9 stickerIds, 16
+				// availableForCombinationSticker, 17
+				// combinationStickerProperty {1 useType}},
+				// 3 sticonProperty {2 sticonIds}}.
+				const property = pkg.sticonIds
+					? [[12, 3, [[15, 2, [11, pkg.sticonIds]]]]]
+					: [[12, 1, [
+						[15, 9, [11, Array.from({ length: pkg.stickerSize }, (_, i) => String(pkg.stickerStart + i))]],
+						[2, 16, true],
+						[12, 17, [[8, 1, pkg.combinationUseType ?? 1]]],
+					]]];
 				return {
 					fields: [[12, 0, [
 						[11, 1, pkg.id],
-						[10, 2, 1],
-						[12, 3, detail],
+						[11, 11, pkg.name],
+						[10, 21, 1],
+						[12, 95, property],
 					]]],
 				};
 			}
@@ -1956,7 +1964,13 @@ export class LegyMock {
 	// Request structs arrive as arg1 (args[1] = the `request` field).
 	// Sync tokens are mock-shaped: "mock-sq-sync-<eventSeq>" for
 	// fetchMyEvents / FORWARD chat events, "mock-sq-before-<messageId>"
-	// as the BACKWARD history cursor fetchSquareChatEvents walks with.
+	// as the per-event syncToken of synthesized history events, which
+	// is the anchor fetchSquareChatEvents BACKWARD walks with.
+	// fetchSquareChatEvents follows the real server (measured
+	// 2026-12-21): no direction + no syncToken = latest page ascending
+	// (+ syncToken/continuationToken); BACKWARD + no syncToken = 0
+	// events, syncToken only; BACKWARD + oldest event's syncToken =
+	// older page descending.
 
 	/** @template T @param {T[]} items @param {string} [continuationToken] @param {number} [limit] @returns {{ slice: T[], continuationToken: string | undefined }} */
 	#page(items, continuationToken, limit) {
@@ -2005,6 +2019,28 @@ export class LegyMock {
 				],
 			],
 		];
+	}
+
+	/**
+	 * Synthesize history events from current messages (so unsent
+	 * messages do not resurrect and reactions/read state are current).
+	 * Each event's syncToken is "mock-sq-before-<messageId>", usable as
+	 * the BACKWARD anchor for the next older page.
+	 * @param {MockSquareChat} chat @param {MockMessage[]} msgs
+	 * @returns {MockSquareEvent[]}
+	 */
+	#squareHistoryEvents(chat, msgs) {
+		return msgs.map((m) => ({
+			seq: 0,
+			createdTime: m.createdTime,
+			type: this.#isSelfSquareMember(m.from) ? 1 : 0,
+			squareChatMid: chat.squareChatMid,
+			squareMid: chat.squareMid,
+			messageId: m.id,
+			message: m,
+			senderDisplayName: this.#squareMemberOf(m.from)?.displayName,
+			syncToken: `mock-sq-before-${m.id}`,
+		}));
 	}
 
 	/** @param {string} path @param {string} name @param {ThriftStruct} args @param {any} arg1 @returns {RpcResult} */
@@ -2089,7 +2125,8 @@ export class LegyMock {
 				};
 			}
 			case "getSquare": {
-				const sq = this.#squareOf(req[1]);
+				// GetSquareRequest.mid is field 2 (not 1).
+				const sq = this.#squareOf(req[2] ?? req[1]);
 				if (!sq) return this.#squareException(404, "mock: square not found");
 				const self = this.#selfSquareMember(sq.mid);
 				return {
@@ -2126,7 +2163,8 @@ export class LegyMock {
 				};
 			}
 			case "getSquareMember": {
-				const member = this.#squareMemberOf(req[1]);
+				// GetSquareMemberRequest.squareMemberMid is field 2.
+				const member = this.#squareMemberOf(req[2] ?? req[1]);
 				if (!member) return this.#squareException(404, "mock: square member not found");
 				return {
 					fields: [
@@ -2146,37 +2184,71 @@ export class LegyMock {
 				const chat = this.#squareChatOf(req[2]);
 				if (!chat) return this.#squareException(404, "mock: square chat not found");
 				const limit = Math.min(1000, Math.max(1, req[4] ?? 100));
-				const direction = req[5] ?? 1; // 1 FORWARD, 2 BACKWARD
-				if (direction === 2) {
-					// History walk: current messages only, so unsent messages
-					// do not resurrect and reactions/read state are current.
-					const before = /^mock-sq-before-(\d+)$/.exec(String(req[3] ?? ""));
-					let msgs = this.#squareMessagesIn(chat.squareChatMid);
-					if (before) msgs = msgs.filter((m) => BigInt(m.id) < BigInt(before[1]));
+				const direction = req[5]; // 1 FORWARD, 2 BACKWARD, omitted = initial/poll
+				const headSyncToken = `mock-sq-sync-${this.state.squareEventSeq}`;
+				// A history continuationToken handed back also walks older.
+				const contAnchor = /^mock-sq-before-\d+$/.test(String(req[7] ?? ""))
+					? req[7]
+					: undefined;
+				if (direction === 2 || contAnchor) {
+					const anchor = req[3] ?? contAnchor;
+					// BACKWARD without a syncToken anchor: 0 events,
+					// syncToken only (real server, measured 2026-12-21).
+					if (!anchor) {
+						return {
+							fields: this.#fetchEventsFields({
+								events: [],
+								syncToken: headSyncToken,
+								continuationToken: undefined,
+							}),
+						};
+					}
+					const before = /^mock-sq-before-(\d+)$/.exec(String(anchor));
+					if (!before) {
+						return this.#squareException(400, "mock: unknown syncToken");
+					}
+					// inclusive (fid 6, BooleanState ON=2) includes the
+					// anchor message itself; default excludes it.
+					const inclusive = req[6] === 2;
+					const msgs = this.#squareMessagesIn(chat.squareChatMid).filter((m) =>
+						inclusive
+							? BigInt(m.id) <= BigInt(before[1])
+							: BigInt(m.id) < BigInt(before[1]),
+					);
 					const page = msgs.slice(-limit);
-					const events = page.map((m) => ({
-						seq: 0,
-						createdTime: m.createdTime,
-						type: this.#isSelfSquareMember(m.from) ? 1 : 0,
-						squareChatMid: chat.squareChatMid,
-						squareMid: chat.squareMid,
-						messageId: m.id,
-						message: m,
-						senderDisplayName: this.#squareMemberOf(m.from)?.displayName,
-						syncToken: `mock-sq-before-${m.id}`,
-					}));
 					return {
 						fields: this.#fetchEventsFields({
-							events,
-							syncToken: page.length
-								? `mock-sq-before-${page[0].id}`
-								: (req[3] ?? "mock-sq-before-0"),
-							continuationToken: undefined,
+							// Older page in descending order (real form).
+							events: this.#squareHistoryEvents(chat, [...page].reverse()),
+							syncToken: page.length ? `mock-sq-before-${page[0].id}` : anchor,
+							continuationToken:
+								msgs.length > page.length && page.length
+									? `mock-sq-before-${page[0].id}`
+									: undefined,
 						}),
 					};
 				}
+				if (!req[3] && !req[7]) {
+					// Initial fetch (direction omitted, no syncToken):
+					// latest page ascending + syncToken/continuationToken.
+					// Explicit FORWARD without a token is unmeasured;
+					// treated the same.
+					const msgs = this.#squareMessagesIn(chat.squareChatMid);
+					const page = msgs.slice(-limit);
+					return {
+						fields: this.#fetchEventsFields({
+							events: this.#squareHistoryEvents(chat, page),
+							syncToken: headSyncToken,
+							continuationToken:
+								msgs.length > page.length && page.length
+									? `mock-sq-before-${page[0].id}`
+									: undefined,
+						}),
+					};
+				}
+				// Poll for newer events after the syncToken.
 				const cursorToken = req[7] ?? req[3];
-				const cursor = cursorToken ? this.#parseSyncSeq(cursorToken) : 0;
+				const cursor = this.#parseSyncSeq(cursorToken);
 				if (cursor === null) {
 					return this.#squareException(400, "mock: unknown syncToken");
 				}

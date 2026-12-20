@@ -81,14 +81,29 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 		["モック 自分", "佐藤 花", "鈴木 健", "高橋 葵"],
 	);
 
-	// BACKWARD history + syncToken cursor paging (limit 2 -> older page).
-	const hist = await sq.fetchSquareChatEvents({
+	// オープンチャット history, real-server form (measured 2026-12-21):
+	// BACKWARD without a syncToken anchor returns 0 events + syncToken.
+	const backwardNoToken = await sq.fetchSquareChatEvents({
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 50,
 		direction: "BACKWARD",
 	});
+	assert.equal(backwardNoToken.events.length, 0);
+	assert.ok(backwardNoToken.syncToken);
+	// Initial page: direction omitted, no syncToken -> latest 50 ascending
+	// + syncToken + continuationToken.
+	const hist = await sq.fetchSquareChatEvents({
+		squareChatMid: SQUARE_CHAT_MID,
+		limit: 50,
+	});
 	// 120 history + 6 seed messages (incl. OBS image); limit 50 returns the latest page.
 	assert.equal(hist.events.length, 50);
+	assert.ok(hist.syncToken);
+	assert.ok(hist.continuationToken);
+	{
+		const ids = hist.events.map((ev) => BigInt(eventMessage(ev).id));
+		assert.deepEqual(ids, [...ids].sort((a, b) => (a < b ? -1 : 1)));
+	}
 	const histTexts = hist.events.map((ev) => eventMessage(ev).text);
 	assert.equal(histTexts[histTexts.length - 1], "未読のスクエアメッセージです");
 	assert.equal(histTexts[histTexts.length - 2], undefined); // OBS image seed
@@ -100,18 +115,14 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	assert.equal(eventMessage(ownSeed).from, selfMember.squareMemberMid);
 	assert.equal(eventMessage(ownSeed).readCount, 2);
 	assert.equal(eventMessage(ownSeed).reactions.length, 1);
-	// Page BACKWARD to the very beginning: 126 messages total, then stop.
+	// Walk to the very beginning: initial page, then BACKWARD anchored on
+	// the oldest fetched event's syncToken (descending pages). 126 total;
+	// the last page is short and carries no continuationToken.
 	{
 		const seen = new Set();
-		let syncToken;
+		let page = hist;
 		let pages = 0;
 		for (;;) {
-			const page = await sq.fetchSquareChatEvents({
-				squareChatMid: SQUARE_CHAT_MID,
-				limit: 50,
-				direction: "BACKWARD",
-				...(syncToken ? { syncToken } : {}),
-			});
 			for (const ev of page.events) {
 				const id = String(eventMessage(ev).id);
 				assert.ok(!seen.has(id), `duplicate ${id}`);
@@ -119,36 +130,47 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 			}
 			pages++;
 			assert.ok(pages < 10);
-			if (!page.syncToken || page.events.length === 0) break;
-			syncToken = page.syncToken;
-			if (seen.size >= 126) {
-				const tail = await sq.fetchSquareChatEvents({
-					squareChatMid: SQUARE_CHAT_MID,
-					limit: 50,
-					direction: "BACKWARD",
-					syncToken,
-				});
-				assert.equal(tail.events.length, 0);
+			if (page.events.length < 50) {
+				assert.equal(page.continuationToken, undefined);
 				break;
 			}
+			// Oldest event: first of the ascending initial page, last of a
+			// descending BACKWARD page.
+			const oldest = pages === 1 ? page.events[0] : page.events.at(-1);
+			page = await sq.fetchSquareChatEvents({
+				squareChatMid: SQUARE_CHAT_MID,
+				limit: 50,
+				direction: "BACKWARD",
+				syncToken: oldest.syncToken,
+			});
+			const ids = page.events.map((ev) => BigInt(eventMessage(ev).id));
+			assert.deepEqual(ids, [...ids].sort((a, b) => (a > b ? -1 : 1)));
 		}
 		assert.equal(seen.size, 126);
+		// One more BACKWARD from the oldest message: empty page.
+		const tail = await sq.fetchSquareChatEvents({
+			squareChatMid: SQUARE_CHAT_MID,
+			limit: 50,
+			direction: "BACKWARD",
+			syncToken: page.events.at(-1).syncToken,
+		});
+		assert.equal(tail.events.length, 0);
 	}
 	const page1 = await sq.fetchSquareChatEvents({
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 2,
-		direction: "BACKWARD",
 	});
 	assert.equal(page1.events.length, 2);
 	const page2 = await sq.fetchSquareChatEvents({
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 2,
 		direction: "BACKWARD",
-		syncToken: page1.syncToken,
+		syncToken: page1.events[0].syncToken,
 	});
+	// Older page, descending.
 	assert.deepEqual(
 		page2.events.map((ev) => eventMessage(ev).text),
-		["既読とリアクションの確認用メッセージ", "@モック 自分 スクエアメンション確認"],
+		["@モック 自分 スクエアメンション確認", "既読とリアクションの確認用メッセージ"],
 	);
 
 	// fetchMyEvents bootstrap: token-less call replays create events so
@@ -207,7 +229,6 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	const hist2 = await sq.fetchSquareChatEvents({
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 50,
-		direction: "BACKWARD",
 	});
 	const reacted = hist2.events.map(eventMessage).find((m) => String(m.id) === String(sentMsg.id));
 	assert.equal(reacted.reactions.length, 1);
@@ -254,7 +275,6 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	const histRead = await sq.fetchSquareChatEvents({
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 50,
-		direction: "BACKWARD",
 	});
 	assert.equal(eventMessage(histRead.events.find((ev) => eventMessage(ev)?.id === sentMsg.id)).readCount, 1);
 	// Same reader again: event still fires, readCount does not double-count.
@@ -266,7 +286,6 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	const histRead2 = await sq.fetchSquareChatEvents({
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 50,
-		direction: "BACKWARD",
 	});
 	assert.equal(eventMessage(histRead2.events.find((ev) => eventMessage(ev)?.id === sentMsg.id)).readCount, 1);
 	const drained = await sq.fetchMyEvents({ syncToken: mineRead.syncToken, limit: 100 });
@@ -284,7 +303,6 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	const hist3 = await sq.fetchSquareChatEvents({
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 50,
-		direction: "BACKWARD",
 	});
 	assert.ok(!hist3.events.map(eventMessage).some((m) => m.id === sentMsg.id));
 });

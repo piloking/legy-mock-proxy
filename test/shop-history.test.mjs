@@ -32,7 +32,7 @@ async function login() {
 	);
 }
 
-test("shop: owned packages + product detail (sticker ranges / sticon ids)", async () => {
+test("shop: owned packages + product detail (real ProductDetail shape)", async () => {
 	const client = await login();
 	const shop = new ShopService(client.base);
 	const summaries = await shop.getOwnedProductSummaries({
@@ -54,7 +54,22 @@ test("shop: owned packages + product detail (sticker ranges / sticon ids)", asyn
 		productVersion: 1,
 		locale: { language: "ja", country: "JP" },
 	});
-	assert.ok(JSON.stringify(product).includes('"1":1') || JSON.stringify(product).length > 0);
+	// Real ProductDetail wire shape; linejs thrift defs name the
+	// result struct obfuscated (YN0_Ob1_E0), so renaming does not
+	// apply and everything stays numeric-keyed: 95 productProperty
+	// union {1 stickerProperty {9 stickerIds, 16 available, 17
+	// combination {1 useType}}}.
+	assert.deepEqual(product[95][1][9], ["1", "2", "3", "4", "5", "6", "7", "8"]);
+	assert.equal(product[95][1][16], true);
+	assert.equal(product[95][1][17][1], 1);
+	const emojiProduct = await shop.getProductByVersion({
+		shopId: "sticonshop",
+		productId: "mock-emoji-1",
+		productVersion: 1,
+		locale: { language: "ja", country: "JP" },
+	});
+	assert.deepEqual(emojiProduct[95][3][2],
+		["1", "2", "3", "4", "5", "6", "7", "8"]);
 });
 
 test("talk history: page backwards to the beginning, mention/flex seeds present", async () => {

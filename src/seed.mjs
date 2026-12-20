@@ -172,6 +172,10 @@ function seedSquares() {
 		squareMemberMid: mid("p", n),
 		squareMid,
 		displayName,
+		// Member icon hash (SquareMember field 4); clients map it to
+		// https://profile.line-scdn.net/<hash>. One member stays
+		// hash-less so the initial-letter fallback is exercised.
+		profileImageObsHash: n === 303 ? "" : `mock-square-member-icon-${n}`,
 		role, // 1 ADMIN, 2 CO_ADMIN, 10 MEMBER
 		membershipState: 2, // JOINED
 		ableToReceiveMessage: true,
