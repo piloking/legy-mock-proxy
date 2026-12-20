@@ -227,8 +227,14 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   悪意ある例含む）seed。Talkは `getPreviousMessagesV2WithRequest`、
   Squareは `fetchSquareChatEvents` BACKWARDで全件遡れる。
 - compact送信 `/CA5`（平文）/ `/ECA5`（E2EE）。
-- OBS: `POST /obs/*` `/r/*` アップロード、`GET /r/talk/m/<id>` ダウンロード、
-  スタンプ/画像プレースホルダ `GET /stickers/*`（1x1 PNG、`<img>` 用）。
+- OBS: `POST /r/{talk,g2}/m/reqseq`（平文メディア、メッセージ作成）、
+  `POST /r/talk/m/<id>`（予約IDへ添付）、
+  `POST /r/talk/{emi,emv,ema,emf}/<tempId>`（E2EE暗号文を不透明保存、
+  `__ud-preview` / `__ud-hash` sidecar付き、x-obs-oidは数値ID）、
+  `GET /r/{talk,g2}/m/<id>[/preview|/object_info.obs]`、
+  `GET /r/talk/{emi,emv,ema,emf}/<oid>` ダウンロード
+  （Range 206 / HEAD対応）。スタンプ/画像プレースホルダ
+  `GET /stickers/*`（1x1 PNG、`<img>` 用）。
 - mockログイン情報: QR PIN `123456` /
   email `mock@example.invalid` + `mock-password`（pincode `114514`）。
   tokenは `mock-legacy-token-...` / JWT `alg:none` + `mock:true` で

@@ -79,6 +79,7 @@ export function seedMessages() {
 		// 1:1 with 佐藤 花
 		msg(hana, SELF_MID, 0, "おはよう！モックサーバーの表示確認だよ"),
 		msg(SELF_MID, hana, 0, "おはよう。legy mock から配信されてる", { readCount: 1 }),
+		msg(hana, SELF_MID, 0, `リンク確認 https://example.com/path。line://nv/chat と line://ti/p/${ken} と line://au/q/secret`),
 		msg(hana, SELF_MID, 0, "スタンプも送るね"),
 		msg(hana, SELF_MID, 0, undefined, {
 			contentType: 7,
@@ -121,6 +122,13 @@ export function seedMessages() {
 			contentMetadata: {
 				ALT_TEXT: "モックFlexのお知らせ",
 				FLEX_JSON: flexBubble("お知らせ", "Flex Message の表示確認用バブルです。", "https://example.com/"),
+			},
+		}),
+		msg(aoi, GROUP_MID, 2, undefined, {
+			contentType: 22, // FLEX with a line:// uri action
+			contentMetadata: {
+				ALT_TEXT: "リンクFlex（モック）",
+				FLEX_JSON: flexBubble("リンクFlex", "line:// URIアクションの確認用です。", "line://square/main"),
 			},
 		}),
 		msg(sho, GROUP_MID, 2, undefined, {
@@ -276,6 +284,11 @@ function seedSquares() {
 			contentMetadata: {
 				MENTION: JSON.stringify({ MENTIONEES: [{ S: "0", E: "7", M: mid("p", 300) }] }),
 			},
+		}),
+		msg(mid("p", 301), SQUARE_CHAT_MID, undefined, {
+			contentType: 1, // IMAGE (OBS object mock-square-image-1)
+			contentMetadata: { OID: "mock-square-image-1", FILE_NAME: "mock-square-image.png", MEDIA_CONTENT_INFO: '{"serviceType":"OBS"}' },
+			hasContent: true,
 		}),
 		msg(mid("p", 303), SQUARE_CHAT_MID, "未読のスクエアメッセージです", { readBySelf: false }),
 		// 開発メモ

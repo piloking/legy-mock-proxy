@@ -89,7 +89,7 @@ import {
  *   operations: MockOperation[],
  *   revision: number,
  *   messageSeq: bigint,
- *   obsObjects: Map<string, { data: Buffer, contentType: string, params: Record<string, any> }>,
+ *   obsObjects: Map<string, { data: Buffer, contentType: string, params: Record<string, any>, path?: string }>,
  *   obsSeq: number,
  *   selfE2EEKeys: E2EEKeyEntry[],
  *   friendE2EEKeys: Map<string, E2EEKeyEntry>,
@@ -134,6 +134,31 @@ const b64url = (buf) => Buffer.from(buf).toString("base64url");
 
 /** First value of a possibly-array header.
  * @param {string | string[] | undefined} value @returns {string | undefined} */
+/** OBS X-Obs-Params type -> LINE ContentType numeric. */
+const OBS_CONTENT_TYPES = { image: 1, gif: 1, video: 2, audio: 3, file: 14 };
+
+/**
+ * Stored-object MIME type: the upload content-type is octet-stream for
+ * plain OBS (and ciphertext for E2EE), so prefer the file-name extension,
+ * then the OBS type, then the header.
+ * @param {Record<string, any>} params @param {string | undefined} headerType
+ * @returns {string}
+ */
+function obsContentType(params, headerType) {
+	const name = String(params?.name ?? "").toLowerCase();
+	const byExt = {
+		png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+		webp: "image/webp", mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm",
+		m4a: "audio/mp4", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg",
+		pdf: "application/pdf", txt: "text/plain",
+	};
+	const ext = name.split(".").at(-1) ?? "";
+	if (byExt[ext]) return byExt[ext];
+	if (headerType && headerType !== "application/octet-stream") return headerType;
+	return { image: "image/jpeg", gif: "image/gif", video: "video/mp4", audio: "audio/mp4" }[params?.type]
+		?? "application/octet-stream";
+}
+
 function headerValue(value) {
 	return Array.isArray(value) ? value[0] : value;
 }
@@ -345,6 +370,12 @@ export class LegyMock {
 			data: PNG_1PX,
 			contentType: "image/png",
 			params: { type: "image", name: "mock-image.png" },
+		});
+		this.state.obsObjects.set("mock-square-image-1", {
+			data: PNG_1PX,
+			contentType: "image/png",
+			params: { type: "image", name: "mock-square-image.png" },
+			path: "/r/g2/m/seed",
 		});
 		this.state.obsObjects.set("mock-file-1", {
 			data: Buffer.from("legy-mock-proxy file content\n"),
@@ -2212,12 +2243,16 @@ export class LegyMock {
 				return send(200, PNG_1PX, { "content-type": "image/png" });
 			}
 			if (path.startsWith("/obs/") || path.startsWith("/r/")) {
-				return this.#obsDownload(path, send, sendJson);
+				return this.#obsDownload(req, path, send, sendJson);
 			}
 			if (["/S4", "/S3", "/SQ1", "/AS4", "/SYNC4", "/P4"].includes(path)) {
 				return send(403, "");
 			}
 			return send(404, "");
+		}
+
+		if (req.method === "HEAD" && (path.startsWith("/obs/") || path.startsWith("/r/"))) {
+			return this.#obsDownload(req, path, send, sendJson, true);
 		}
 
 		if (req.method === "POST") {
@@ -2417,48 +2452,190 @@ export class LegyMock {
 		});
 	}
 
-	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send */
+	/**
+	 * OBS upload mock. Covers the shapes linejs produces:
+	 * - POST /r/{talk,g2}/m/reqseq (X-Obs-Params tomid/type/name):
+	 *   plain media; the server creates the message (Square / Talk).
+	 * - POST /r/talk/m/<messageId>: attach to a reserved message (room).
+	 * - POST /r/talk/{emi,emv,ema,emf}/<tempId>: E2EE ciphertext object;
+	 *   the message itself arrives later via sendMessage chunks.
+	 * - .../<oid>__ud-preview and .../<oid>__ud-hash sidecars: stored
+	 *   under the suffixed key, x-obs-oid echoes the base oid (linejs
+	 *   verifies the preview upload returns the same objId).
+	 * Object ids are numeric message-id-shaped strings.
+	 * @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send
+	 */
 	#obsUpload(req, path, body, send) {
 		let params = {};
 		try {
 			params = JSON.parse(Buffer.from(headerValue(req.headers["x-obs-params"]) ?? "", "base64").toString());
 		} catch {}
-		const oid = `mock-obs-${++this.state.obsSeq}`;
-		this.state.obsObjects.set(oid, {
-			data: body,
-			contentType: headerValue(req.headers["content-type"]) ?? "application/octet-stream",
-			params,
-		});
+		const parts = path.split("/").filter(Boolean); // ["r", svc, ns, tail]
+		const tail = parts[3] ?? "";
+		const sidecar = tail.match(/^(.+)__(ud-preview|ud-hash)$/);
+		let oid;
+		if (sidecar) {
+			oid = sidecar[1];
+			this.state.obsObjects.set(tail, {
+				data: body,
+				contentType: headerValue(req.headers["content-type"]) ?? "application/octet-stream",
+				params,
+				path,
+			});
+		} else {
+			oid = this.#nextMessageId();
+			this.state.obsObjects.set(oid, {
+				data: body,
+				contentType: obsContentType(params, headerValue(req.headers["content-type"])),
+				params,
+				path,
+			});
+			if (parts[2] === "m" && tail === "reqseq" && params.tomid) {
+				this.#createObsMessage(oid, params, body.length);
+			} else if (parts[2] === "m" && tail && tail !== "reqseq") {
+				this.#attachObsMessage(tail, oid, params, body.length);
+			}
+		}
 		const hash = createHash("sha256").update(body).digest("hex");
-		this.#log({ obsUpload: path, oid, size: body.length });
+		this.#log({ obsUpload: path, oid, size: body.length, type: params.type });
 		return send(200, "", { "x-obs-oid": oid, "x-obs-hash": hash });
 	}
 
-	/** @param {string} path @param {SendFn} send @param {SendJsonFn} sendJson */
-	#obsDownload(path, send, sendJson) {
-		// /r/talk/m/<messageId>[/preview|/object_info.obs]
-		// /obs/<...>/<oid> and /r/<...>/<oid>
+	/**
+	 * reqseq-mode plain media upload: create the Talk/Square message the
+	 * way the real OBS service does. Message id == oid so the sender's
+	 * optimistic DTO and the history/event copy dedupe in clients.
+	 * @param {string} oid @param {Record<string, any>} params @param {number} size
+	 */
+	#createObsMessage(oid, params, size) {
+		const contentType = OBS_CONTENT_TYPES[params.type] ?? 14;
+		const contentMetadata = {
+			OID: oid,
+			FILE_NAME: params.name ?? "mock-media",
+			FILE_SIZE: String(size),
+			...(params.duration ? { DURATION: String(params.duration) } : {}),
+			MEDIA_CONTENT_INFO: JSON.stringify({ serviceType: "OBS", category: params.cat ?? "original" }),
+		};
+		const tomid = String(params.tomid);
+		const chat = this.#squareChatOf(tomid);
+		if (chat) {
+			const self = this.#selfSquareMember(chat.squareMid);
+			this.#addSquareMessage(
+				{
+					id: oid,
+					from: self?.squareMemberMid ?? SELF_MID,
+					to: tomid,
+					toType: 4,
+					createdTime: Date.now(),
+					contentType,
+					contentMetadata,
+					readCount: 0,
+					reactions: [],
+					readBySelf: true,
+				},
+				1, // SEND_MESSAGE
+			);
+			return;
+		}
+		const toType = tomid.startsWith("c") ? 2 : tomid.startsWith("r") ? 1 : 0;
+		this.#addMessage(
+			{
+				id: oid,
+				from: SELF_MID,
+				to: tomid,
+				toType,
+				createdTime: Date.now(),
+				contentType,
+				contentMetadata,
+				readCount: 0,
+				reactions: [],
+			},
+			25, // SEND_MESSAGE
+		);
+	}
+
+	/**
+	 * Reserved-id upload (room flow): fill in the placeholder message
+	 * created by sendMessage with the OBS object reference.
+	 * @param {string} messageId @param {string} oid
+	 * @param {Record<string, any>} params @param {number} size
+	 */
+	#attachObsMessage(messageId, oid, params, size) {
+		const message =
+			this.state.messages.find((m) => m.id === messageId) ??
+			this.state.squareMessages.find((m) => m.id === messageId);
+		if (!message) return;
+		message.contentType = OBS_CONTENT_TYPES[params.type] ?? message.contentType;
+		message.contentMetadata = {
+			...(message.contentMetadata ?? {}),
+			OID: oid,
+			FILE_NAME: params.name ?? "mock-media",
+			FILE_SIZE: String(size),
+			...(params.duration ? { DURATION: String(params.duration) } : {}),
+		};
+	}
+
+	/**
+	 * OBS download mock:
+	 * - GET /r/{talk,g2}/m/<messageId>[/preview|/object_info.obs]
+	 * - GET /r/talk/{emi,emv,ema,emf}/<oid> (E2EE ciphertext, opaque here)
+	 * - GET /obs/<...>/<oid>, /r/<...>/<oid>
+	 * Range requests get 206 partial content; HEAD returns headers only.
+	 * @param {import("node:http").IncomingMessage} req @param {string} path
+	 * @param {SendFn} send @param {SendJsonFn} sendJson @param {boolean} [headOnly]
+	 */
+	#obsDownload(req, path, send, sendJson, headOnly = false) {
 		const parts = path.split("/").filter(Boolean);
-		if (parts[1] === "talk" && parts[2] === "m" && parts[3]) {
-			const message = this.state.messages.find((m) => m.id === parts[3]);
-			const oid = message?.contentMetadata?.OID ?? parts[3];
-			const obj = oid ? this.state.obsObjects.get(oid) : undefined;
+		let oid;
+		let obj;
+		if ((parts[1] === "talk" || parts[1] === "g2") && parts[2] === "m" && parts[3]) {
+			const message =
+				this.state.messages.find((m) => m.id === parts[3]) ??
+				this.state.squareMessages.find((m) => m.id === parts[3]);
+			oid = message?.contentMetadata?.OID ?? parts[3];
+			if (parts[4] === "preview") {
+				obj = this.state.obsObjects.get(`${oid}__ud-preview`) ?? this.state.obsObjects.get(oid);
+			} else {
+				obj = this.state.obsObjects.get(oid);
+			}
 			if (!obj) return send(404, "");
 			if (parts[4] === "object_info.obs") {
 				return sendJson(200, {
 					oid,
-					svc: "talk",
+					svc: parts[1],
 					size: obj.data.length,
 					name: obj.params?.name ?? "mock",
+					mime: obj.contentType,
 					ctime: new Date().toISOString(),
 				});
 			}
-			return send(200, obj.data, { "content-type": obj.contentType });
+		} else {
+			oid = parts[parts.length - 1];
+			obj = this.state.obsObjects.get(oid);
+			if (!obj) return send(404, "");
 		}
-		const oid = parts[parts.length - 1];
-		const obj = this.state.obsObjects.get(oid);
-		if (!obj) return send(404, "");
-		return send(200, obj.data, { "content-type": obj.contentType });
+		const range = headerValue(req.headers.range);
+		const match = range?.match(/^bytes=(\d*)-(\d*)$/);
+		if (match && (match[1] || match[2])) {
+			const total = obj.data.length;
+			let start = match[1] ? Number(match[1]) : Math.max(0, total - Number(match[2]));
+			let end = match[1] && match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+			if (start > end || start >= total) {
+				return send(416, "", { "content-range": `bytes */${total}` });
+			}
+			const slice = obj.data.subarray(start, end + 1);
+			return send(206, headOnly ? "" : slice, {
+				"content-type": obj.contentType,
+				"content-length": String(slice.length),
+				"content-range": `bytes ${start}-${end}/${total}`,
+				"accept-ranges": "bytes",
+			});
+		}
+		return send(200, headOnly ? "" : obj.data, {
+			"content-type": obj.contentType,
+			"content-length": String(obj.data.length),
+			"accept-ranges": "bytes",
+		});
 	}
 
 	// ---------- Note REST JSON mock ----------
@@ -2660,7 +2837,7 @@ export class LegyMock {
 				})),
 				revision: S.revision,
 				operations: S.operations.length,
-				obsObjects: [...S.obsObjects.keys()],
+				obsObjects: [...S.obsObjects.entries()].map(([oid, o]) => ({ oid, size: o.data.length, params: o.params, path: o.path })),
 			});
 		}
 		if (req.method === "GET" && path === "/__mock__/requests") {

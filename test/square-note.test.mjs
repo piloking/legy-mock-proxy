@@ -86,11 +86,12 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 		limit: 50,
 		direction: "BACKWARD",
 	});
-	// 120 history + 5 seed messages; limit 50 returns the latest page.
+	// 120 history + 6 seed messages (incl. OBS image); limit 50 returns the latest page.
 	assert.equal(hist.events.length, 50);
 	const histTexts = hist.events.map((ev) => eventMessage(ev).text);
 	assert.equal(histTexts[histTexts.length - 1], "未読のスクエアメッセージです");
-	assert.match(histTexts[histTexts.length - 2], /スクエアメンション確認/);
+	assert.equal(histTexts[histTexts.length - 2], undefined); // OBS image seed
+	assert.match(histTexts[histTexts.length - 3], /スクエアメンション確認/);
 	const ownSeed = hist.events.find(
 		(ev) => eventMessage(ev).text === "既読とリアクションの確認用メッセージ",
 	);
@@ -98,7 +99,7 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	assert.equal(eventMessage(ownSeed).from, selfMember.squareMemberMid);
 	assert.equal(eventMessage(ownSeed).readCount, 2);
 	assert.equal(eventMessage(ownSeed).reactions.length, 1);
-	// Page BACKWARD to the very beginning: 125 messages total, then stop.
+	// Page BACKWARD to the very beginning: 126 messages total, then stop.
 	{
 		const seen = new Set();
 		let syncToken;
@@ -119,7 +120,7 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 			assert.ok(pages < 10);
 			if (!page.syncToken || page.events.length === 0) break;
 			syncToken = page.syncToken;
-			if (seen.size >= 125) {
+			if (seen.size >= 126) {
 				const tail = await sq.fetchSquareChatEvents({
 					squareChatMid: SQUARE_CHAT_MID,
 					limit: 50,
@@ -130,7 +131,7 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 				break;
 			}
 		}
-		assert.equal(seen.size, 125);
+		assert.equal(seen.size, 126);
 	}
 	const page1 = await sq.fetchSquareChatEvents({
 		squareChatMid: SQUARE_CHAT_MID,
@@ -146,7 +147,7 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	});
 	assert.deepEqual(
 		page2.events.map((ev) => eventMessage(ev).text),
-		["Square mock の表示確認中", "既読とリアクションの確認用メッセージ"],
+		["既読とリアクションの確認用メッセージ", "@モック 自分 スクエアメンション確認"],
 	);
 
 	// fetchMyEvents bootstrap: token-less call replays create events so

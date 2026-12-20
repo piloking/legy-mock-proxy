@@ -200,7 +200,7 @@ test("OBS upload/download and sticker image", async () => {
 		obsPath: "talk/m/reqseq",
 		filename: "hello.txt",
 	});
-	assert.ok(up.objId.startsWith("mock-obs-"));
+	assert.match(up.objId, /^\d+$/);
 	const down = await client.base.obs.downloadObjectForService({
 		obsPath: "talk/m",
 		oid: up.objId,
