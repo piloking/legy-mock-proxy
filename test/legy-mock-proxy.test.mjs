@@ -97,7 +97,7 @@ test("QR login (legacy) -> profile/friends/chats/history/send/sync", async () =>
 		syncReason: "INTERNAL",
 	});
 	assert.ok(history.some((m) => m.contentType === "STICKER"));
-	assert.ok(history.some((m) => m.reactions?.length === 1));
+	assert.ok(history.some((m) => (m.reactions?.length ?? 0) >= 1));
 
 	// E2EE seed message decrypts with linejs.
 	const e2eeMsg = history.find((m) => m.chunks);

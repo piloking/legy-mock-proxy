@@ -206,7 +206,7 @@ const SQUARE_METHODS = new Set([
 	"destroyMessage",
 ]);
 const CHANNEL_METHODS = new Set(["issueChannelToken", "approveChannelAndIssueChannelToken"]);
-const SHOP_METHODS = new Set(["getOwnedProductSummaries", "getProductByVersion"]);
+const SHOP_METHODS = new Set(["getOwnedProductSummaries", "getProductByVersion", "createCombinationSticker", "canCreateCombinationSticker", "isStickerAvailableForCombinationSticker"]);
 // Mock owned sticker/emoji packages (shop service /TSHOP4).
 const SHOP_PACKAGES = [
 	{ id: "1", name: "モックスタンプ1", stickerStart: 1, stickerSize: 8 },
@@ -784,7 +784,14 @@ export class LegyMock {
 					(m.reactions ?? []).map((r) => [
 						[11, 1, r.fromUserMid],
 						[10, 2, r.atMillis],
-						[12, 3, [[8, 1, r.reactionType]]],
+						[12, 3, r.paidReactionType
+							? [[12, 2, [
+								[11, 1, r.paidReactionType.productId],
+								[11, 2, r.paidReactionType.emojiId],
+								[8, 3, r.paidReactionType.resourceType ?? 1],
+								[10, 4, r.paidReactionType.version ?? 1],
+							]]]
+							: [[8, 1, r.reactionType]]],
 					]),
 				],
 			],
@@ -1677,13 +1684,31 @@ export class LegyMock {
 			case "react": {
 				const req = arg1;
 				const messageId = String(req[2]);
+				const paid = req[3]?.[2];
 				const reactionType = req[3]?.[1] ?? 2;
 				const m = S.messages.find((x) => x.id === messageId);
 				if (!m) return { exception: [64, "mock: MESSAGE_NOT_FOUND"] };
 				m.reactions = (m.reactions ?? []).filter((r) => r.fromUserMid !== SELF_MID);
-				if (reactionType !== 1) {
+				if (paid) {
+					m.reactions.push({
+						fromUserMid: SELF_MID, atMillis: Date.now(), reactionType: 0,
+						paidReactionType: {
+							productId: String(paid[1] ?? ""), emojiId: String(paid[2] ?? ""),
+							resourceType: paid[3] ?? 1, version: Number(paid[4] ?? 1),
+						},
+					});
+				} else if (reactionType !== 1) {
 					m.reactions.push({ fromUserMid: SELF_MID, atMillis: Date.now(), reactionType });
 				}
+				this.#pushOperation({ type: 139, param1: m.to, param2: m.id });
+				return { fields: [] };
+			}
+			case "cancelReaction": {
+				const req = arg1;
+				const messageId = String(req[2]);
+				const m = S.messages.find((x) => x.id === messageId);
+				if (!m) return { exception: [64, "mock: MESSAGE_NOT_FOUND"] };
+				m.reactions = (m.reactions ?? []).filter((r) => r.fromUserMid !== SELF_MID);
 				this.#pushOperation({ type: 139, param1: m.to, param2: m.id });
 				return { fields: [] };
 			}
@@ -1886,6 +1911,34 @@ export class LegyMock {
 						[12, 3, detail],
 					]]],
 				};
+			}
+			case "canCreateCombinationSticker": {
+				const req = args?.[1] ?? {};
+				const packageIds = (req[1] ?? []).map(String);
+				const usable = packageIds.filter((id) => id === "1" || id === "2");
+				return { fields: [[12, 0, [
+					[2, 1, usable.length > 0],
+					[15, 2, [11, usable]],
+				]]] };
+			}
+			case "isStickerAvailableForCombinationSticker": {
+				const req = args?.[1] ?? {};
+				const packageId = String(req[1] ?? "");
+				const available = packageId === "1" || packageId === "2";
+				const useType = packageId === "2" ? 2 : available ? 1 : 0;
+				return { fields: [[12, 0, [
+					[2, 1, available],
+					[12, 2, [[8, 1, useType]]],
+				]]] };
+			}
+			case "createCombinationSticker": {
+				const req = args?.[1] ?? {};
+				const stickers = req[2] ?? [];
+				if (!Array.isArray(stickers) || stickers.length < 1 || stickers.length > 6) {
+					return { exception: [1, "mock: combination sticker needs 1-6 stickers"] };
+				}
+				const id = `combination-${stickers.map((st) => String(st[2] ?? "0")).join("-")}-${Date.now() % 100000}`;
+				return { fields: [[12, 0, [[11, 1, id]]]] };
 			}
 			default:
 				return { exception: [1, `mock: shop method not implemented: ${name}`] };

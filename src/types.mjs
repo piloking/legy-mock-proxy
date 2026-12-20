@@ -46,6 +46,7 @@
  * @property {string} fromUserMid user mid (Talk) or squareMemberMid (Square)
  * @property {number} atMillis
  * @property {number} reactionType MessageReactionType numeric value
+ * @property {{productId: string, emojiId: string, resourceType?: number, version?: number}} [paidReactionType] PaidReaction (LINE emoji), Talk only
  */
 
 /**

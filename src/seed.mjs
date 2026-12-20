@@ -88,7 +88,7 @@ export function seedMessages() {
 		}),
 		msg(SELF_MID, hana, 0, "リアクション付きメッセージ", {
 			readCount: 1,
-			reactions: [{ fromUserMid: hana, atMillis: T0 + 3600000, reactionType: 3 }],
+			reactions: [{ fromUserMid: hana, atMillis: T0 + 3600000, reactionType: 3 }, { fromUserMid: hana, atMillis: T0 + 3700000, reactionType: 0, paidReactionType: { productId: "mock-emoji-1", emojiId: "3", resourceType: 1, version: 1 } }],
 		}),
 		// 1:1 with 鈴木 健 (image placeholder + file)
 		msg(ken, SELF_MID, 0, "写真を送ります"),
