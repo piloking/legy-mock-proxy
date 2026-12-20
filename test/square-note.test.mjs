@@ -10,6 +10,7 @@ import { createMockFetch } from "../src/client-fetch.mjs";
 import { LegyProxy } from "../src/proxy.mjs";
 import { readMessage, writeMessage } from "../src/thrift.mjs";
 import {
+	FRIENDS,
 	GROUP_MID,
 	SQUARE_CHAT_MID,
 	SQUARE2_MID,
@@ -346,126 +347,260 @@ async function noteFetch(path, { token, method = "GET", body } = {}) {
 	return { status: res.status, json: await res.json() };
 }
 
-test("note REST: channel token, group/square list, CRUD, comment, like", async () => {
+test("note REST: channel token, group vyline CRUD, square flat CRUD", async () => {
 	const client = await login();
-	const noteToken = (await client.base.channel.issueChannelToken({ channelId: "1655599932" })).token;
-	assert.equal(noteToken, "mock-channel-token-1655599932");
-	const squareToken = (await client.base.channel.issueChannelToken({ channelId: "1657618623" })).token;
-	assert.equal(squareToken, "mock-channel-token-1657618623");
+	// Field 1 token and field 5 channelAccessToken are distinct;
+	// group note uses the HOME channel 1341209850.
+	const note = await client.base.channel.issueChannelToken({ channelId: "1341209850" });
+	assert.equal(note.token, "mock-channel-token-1341209850");
+	assert.equal(note.channelAccessToken, "mock-channel-access-token-1341209850");
+	assert.notEqual(note.token, note.channelAccessToken);
+	const approved = await client.base.channel.approveChannelAndIssueChannelToken({
+		channelId: "1341209850",
+	});
+	assert.equal(approved.token, note.token);
+	assert.equal(approved.channelAccessToken, note.channelAccessToken);
+	const square = await client.base.channel.issueChannelToken({ channelId: "1657618623" });
+	assert.equal(square.token, "mock-channel-token-1657618623");
+	assert.equal(square.channelAccessToken, "mock-channel-access-token-1657618623");
+	const noteToken = note.channelAccessToken;
+	const squareToken = square.channelAccessToken;
 
-	// Seed lists (newest first).
+	// Group seed list (vyline form, newest first).
 	const group = await noteFetch(
-		`/ext/note/nt/api/v57/post/list.json?chatMid=${GROUP_MID}`,
+		`/ext/note/nt/api/v57/post/list.json?homeId=${GROUP_MID}&sourceType=GROUPHOME&likeLimit=10&commentLimit=10&showVideoPostsOnly=false&postLimit=20`,
 		{ token: noteToken },
 	);
 	assert.equal(group.status, 200);
 	assert.equal(group.json.code, 0);
+	assert.equal(group.json.message, "success");
+	assert.equal(group.json.result.homeInfo.homeId, GROUP_MID);
 	assert.equal(group.json.result.posts.length, 2);
-	assert.equal(group.json.result.posts[0].title, "議事メモ（モック）");
-	assert.equal(group.json.result.posts[1].likeCount, 2);
-	assert.equal(group.json.result.posts[1].likedByMe, true);
-	assert.equal(group.json.result.posts[1].commentCount, 1);
+	const seed0 = group.json.result.posts[0].post;
+	assert.equal(seed0.contents.text, "議事メモ（モック）\n\n決まったこと: note mock は REST JSON。");
+	assert.equal(seed0.postInfo.homeId, GROUP_MID);
+	assert.equal(seed0.postInfo.likeCount, 1);
+	assert.equal(seed0.postInfo.likedByMe, false);
+	assert.equal(seed0.postInfo.commentCount, 1);
+	const seed1 = group.json.result.posts[1].post;
+	assert.equal(seed1.postInfo.likeCount, 2);
+	assert.equal(seed1.postInfo.likedByMe, true);
+	assert.equal(seed1.postInfo.commentCount, 1);
+	assert.deepEqual(seed1.contents.textMeta, []);
+	assert.deepEqual(seed1.contents.media, []);
 
-	const square = await noteFetch(
+	// Empty home: homeInfo only, posts omitted (measured shape).
+	const empty = await noteFetch(
+		`/ext/note/nt/api/v57/post/list.json?homeId=${FRIENDS[0].mid}&sourceType=GROUPHOME`,
+		{ token: noteToken },
+	);
+	assert.equal(empty.status, 200);
+	assert.equal(empty.json.result.homeInfo.homeId, FRIENDS[0].mid);
+	assert.equal(empty.json.result.posts, undefined);
+
+	// Square seed list keeps the flat DTO form.
+	const squareList = await noteFetch(
 		`/sn/api/v57/post/list.json?chatMid=${SQUARE_CHAT_MID}`,
 		{ token: squareToken },
 	);
-	assert.equal(square.json.result.posts.length, 2);
-	assert.match(square.json.result.posts[1].authorMid, /^p[0-9a-f]{32}$/);
+	assert.equal(squareList.json.result.posts.length, 2);
+	assert.match(squareList.json.result.posts[1].authorMid, /^p[0-9a-f]{32}$/);
 
-	// Create -> get -> update -> comment -> like/cancel -> delete.
-	const created = await noteFetch("/ext/note/nt/api/v57/post/create.json", {
-		token: noteToken,
-		method: "POST",
-		body: { chatMid: GROUP_MID, title: "新規ノート", body: "本文です" },
-	});
+	// Group create -> get -> update -> comment -> like/cancel -> delete.
+	const created = await noteFetch(
+		`/ext/note/nt/api/v57/post/create.json?homeId=${GROUP_MID}&sourceType=GROUPHOME&ruid=mock-ruid-1`,
+		{
+			token: noteToken,
+			method: "POST",
+			body: {
+				postInfo: {
+					readPermission: { homeID: GROUP_MID, type: "ALL", gids: [] },
+				},
+				contents: { text: "新規ノート\n\n本文です\n2行目" },
+				sourceType: "GROUPHOME",
+				relatedContents: {},
+			},
+		},
+	);
 	assert.equal(created.status, 200);
 	const post = created.json.result.post;
-	assert.ok(post.postId);
-	assert.equal(post.title, "新規ノート");
-	assert.equal(post.likeCount, 0);
-	assert.equal(post.likedByMe, false);
+	assert.ok(post.postInfo.postId);
+	assert.equal(post.postInfo.homeId, GROUP_MID);
+	assert.equal(post.contents.text, "新規ノート\n\n本文です\n2行目");
+	assert.equal(post.postInfo.likeCount, 0);
+	assert.equal(post.postInfo.likedByMe, false);
+	const postId = post.postInfo.postId;
+
+	// Single-line text round-trips with an empty body.
+	const single = await noteFetch(
+		`/ext/note/nt/api/v57/post/create.json?homeId=${GROUP_MID}&sourceType=GROUPHOME&ruid=mock-ruid-2`,
+		{
+			token: noteToken,
+			method: "POST",
+			body: {
+				postInfo: { readPermission: { homeID: GROUP_MID, type: "ALL", gids: [] } },
+				contents: { text: "一行だけ" },
+				sourceType: "GROUPHOME",
+				relatedContents: {},
+			},
+		},
+	);
+	assert.equal(single.json.result.post.contents.text, "一行だけ");
+	await noteFetch(
+		`/ext/note/nt/api/v57/post/delete.json?homeId=${GROUP_MID}&postId=${single.json.result.post.postInfo.postId}`,
+		{ token: noteToken, method: "POST" },
+	);
 
 	const got = await noteFetch(
-		`/ext/note/nt/api/v57/post/get.json?postId=${post.postId}`,
+		`/ext/note/nt/api/v57/post/get.json?homeId=${GROUP_MID}&postId=${postId}`,
 		{ token: noteToken },
 	);
-	assert.equal(got.json.result.post.body, "本文です");
+	assert.equal(got.json.result.post.contents.text, "新規ノート\n\n本文です\n2行目");
 
-	const updated = await noteFetch("/ext/note/nt/api/v57/post/update.json", {
-		token: noteToken,
-		method: "POST",
-		body: { postId: post.postId, title: "更新後タイトル", body: "更新後本文" },
-	});
-	assert.equal(updated.json.result.post.title, "更新後タイトル");
-	assert.ok(updated.json.result.post.updatedAt >= post.updatedAt);
+	const updated = await noteFetch(
+		`/ext/note/nt/api/v57/post/update.json?homeId=${GROUP_MID}`,
+		{
+			token: noteToken,
+			method: "POST",
+			body: {
+				postInfo: {
+					postId,
+					editableContents: ["ALL"],
+					readPermission: { homeID: GROUP_MID },
+				},
+				contents: { text: "更新後タイトル\n\n更新後本文" },
+			},
+		},
+	);
+	assert.equal(updated.json.result.post.contents.text, "更新後タイトル\n\n更新後本文");
+	assert.ok(updated.json.result.post.postInfo.updatedTime >= post.postInfo.updatedTime);
 
-	const commented = await noteFetch("/ext/note/nt/api/v57/comment/create.json", {
-		token: noteToken,
-		method: "POST",
-		body: { postId: post.postId, text: "コメントしました" },
-	});
-	assert.equal(commented.json.result.comment.text, "コメントしました");
-	assert.equal(commented.json.result.post.commentCount, 1);
+	const commented = await noteFetch(
+		`/ext/note/nt/api/v57/comment/create.json?sourceType=GROUPHOME_END&homeId=${GROUP_MID}`,
+		{
+			token: noteToken,
+			method: "POST",
+			body: { commentText: "コメントしました", contentId: postId, contentsList: [] },
+		},
+	);
+	assert.equal(commented.json.result.comment.commentText, "コメントしました");
+	assert.equal(commented.json.result.comment.contentId, postId);
+	assert.ok(commented.json.result.comment.commentId);
 	const comments = await noteFetch(
-		`/ext/note/nt/api/v57/post/comment/getList.json?postId=${post.postId}`,
+		`/ext/note/nt/api/v57/comment/getList.json?contentId=${postId}&homeId=${GROUP_MID}&sourceType=GROUPHOME_END`,
 		{ token: noteToken },
 	);
 	assert.equal(comments.json.result.comments.length, 1);
+	assert.equal(comments.json.result.comments[0].commentText, "コメントしました");
 
-	const liked = await noteFetch("/ext/note/nt/api/v57/like/create.json", {
+	const liked = await noteFetch(`/ext/note/nt/api/v57/like/create.json?homeId=${GROUP_MID}`, {
 		token: noteToken,
 		method: "POST",
-		body: { postId: post.postId },
+		body: { sourceType: "GROUPHOME_END", likeType: "1003", contentId: postId },
 	});
-	assert.equal(liked.json.result.post.likeCount, 1);
-	assert.equal(liked.json.result.post.likedByMe, true);
-	const likedAgain = await noteFetch("/ext/note/nt/api/v57/like/create.json", {
+	assert.equal(liked.json.result.post.postInfo.likeCount, 1);
+	assert.equal(liked.json.result.post.postInfo.likedByMe, true);
+	const likedAgain = await noteFetch(`/ext/note/nt/api/v57/like/create.json?homeId=${GROUP_MID}`, {
 		token: noteToken,
 		method: "POST",
-		body: { postId: post.postId },
+		body: { sourceType: "GROUPHOME_END", likeType: "1003", contentId: postId },
 	});
-	assert.equal(likedAgain.json.result.post.likeCount, 1, "like is idempotent");
-	const unliked = await noteFetch("/ext/note/nt/api/v57/post/like/cancel.json", {
-		token: noteToken,
-		method: "POST",
-		body: { postId: post.postId },
-	});
-	assert.equal(unliked.json.result.post.likeCount, 0);
-	assert.equal(unliked.json.result.post.likedByMe, false);
+	assert.equal(likedAgain.json.result.post.postInfo.likeCount, 1, "like is idempotent");
+	const unliked = await noteFetch(
+		`/ext/note/nt/api/v57/like/cancel.json?homeId=${GROUP_MID}&sourceType=GROUPHOME_END&contentId=${postId}`,
+		{ token: noteToken, method: "POST" },
+	);
+	assert.equal(unliked.json.result.post.postInfo.likeCount, 0);
+	assert.equal(unliked.json.result.post.postInfo.likedByMe, false);
+	const unlikedAgain = await noteFetch(
+		`/ext/note/nt/api/v57/like/cancel.json?homeId=${GROUP_MID}&sourceType=GROUPHOME_END&contentId=${postId}`,
+		{ token: noteToken, method: "POST" },
+	);
+	assert.equal(unlikedAgain.status, 200, "like cancel is idempotent");
 
-	// Square note create carries the square member as author.
+	// Square note create/comment/like keep the flat form; the author
+	// is the square member.
 	const sqCreated = await noteFetch("/sn/api/v57/post/create.json", {
 		token: squareToken,
 		method: "POST",
 		body: { chatMid: SQUARE_CHAT_MID, title: "スクエア新規", body: "本文" },
 	});
 	assert.match(sqCreated.json.result.post.authorMid, /^p[0-9a-f]{32}$/);
-
-	const deleted = await noteFetch("/ext/note/nt/api/v57/post/delete.json", {
-		token: noteToken,
+	const sqPostId = sqCreated.json.result.post.postId;
+	const sqCommented = await noteFetch("/sn/api/v57/comment/create.json", {
+		token: squareToken,
 		method: "POST",
-		body: { postId: post.postId },
+		body: { postId: sqPostId, text: "スクエアコメント" },
 	});
+	assert.equal(sqCommented.json.result.comment.text, "スクエアコメント");
+	assert.equal(sqCommented.json.result.post.commentCount, 1);
+	const sqLiked = await noteFetch("/sn/api/v57/like/create.json", {
+		token: squareToken,
+		method: "POST",
+		body: { postId: sqPostId },
+	});
+	assert.equal(sqLiked.json.result.post.likeCount, 1);
+	assert.equal(sqLiked.json.result.post.likedByMe, true);
+
+	const deleted = await noteFetch(
+		`/ext/note/nt/api/v57/post/delete.json?homeId=${GROUP_MID}&postId=${postId}`,
+		{ token: noteToken, method: "POST" },
+	);
 	assert.equal(deleted.status, 200);
+	assert.equal(deleted.json.result.deleted, true);
 	const gone = await noteFetch(
-		`/ext/note/nt/api/v57/post/get.json?postId=${post.postId}`,
+		`/ext/note/nt/api/v57/post/get.json?homeId=${GROUP_MID}&postId=${postId}`,
 		{ token: noteToken },
 	);
 	assert.equal(gone.status, 404);
+	assert.notEqual(gone.json.code, 0);
 });
 
-test("note REST: auth required, error pages unchanged", async () => {
+test("note REST: old form rejected, auth required, error pages unchanged", async () => {
 	await login();
-	for (const path of [
-		`/ext/note/nt/api/v57/post/list.json?chatMid=${GROUP_MID}`,
-		`/sn/api/v57/post/list.json?chatMid=${SQUARE_CHAT_MID}`,
-	]) {
+	const groupList = `/ext/note/nt/api/v57/post/list.json?homeId=${GROUP_MID}&sourceType=GROUPHOME`;
+	const squareList = `/sn/api/v57/post/list.json?chatMid=${SQUARE_CHAT_MID}`;
+	for (const path of [groupList, squareList]) {
 		const noToken = await noteFetch(path);
 		assert.equal(noToken.status, 401, path);
+		assert.equal(noToken.json.code, 401, path);
 		const badToken = await noteFetch(path, { token: "not-a-mock-token" });
 		assert.equal(badToken.status, 401, path);
 	}
+	// Old group form: field-1 token, old NOTE channel, chatMid query.
+	for (const token of [
+		"mock-channel-token-1341209850",
+		"mock-channel-token-1655599932",
+		"mock-channel-access-token-1655599932",
+		"mock-channel-access-token-1657618623",
+	]) {
+		const res = await noteFetch(groupList, { token });
+		assert.equal(res.status, 401, token);
+	}
+	const chatMidForm = await noteFetch(
+		`/ext/note/nt/api/v57/post/list.json?chatMid=${GROUP_MID}`,
+		{ token: "mock-channel-access-token-1341209850" },
+	);
+	assert.equal(chatMidForm.status, 400, "homeId required");
+	// Square side also requires the channelAccessToken, not field 1.
+	const squareOldToken = await noteFetch(squareList, {
+		token: "mock-channel-token-1657618623",
+	});
+	assert.equal(squareOldToken.status, 401);
+	// Unknown homeId / postId: error envelope with non-zero code.
+	const unknownHome = await noteFetch(
+		"/ext/note/nt/api/v57/post/list.json?homeId=c00000000000000000000000000000fff&sourceType=GROUPHOME",
+		{ token: "mock-channel-access-token-1341209850" },
+	);
+	assert.equal(unknownHome.status, 404);
+	assert.notEqual(unknownHome.json.code, 0);
+	assert.equal(unknownHome.json.result, null);
+	const unknownPost = await noteFetch(
+		`/ext/note/nt/api/v57/post/get.json?homeId=${GROUP_MID}&postId=nope`,
+		{ token: "mock-channel-access-token-1341209850" },
+	);
+	assert.equal(unknownPost.status, 404);
+	assert.notEqual(unknownPost.json.code, 0);
 	// Bare paths keep the measured error pages.
 	for (const path of ["/sn", "/ext/note/nt"]) {
 		const res = await fetch(mock.baseUrl + path);
@@ -473,7 +608,7 @@ test("note REST: auth required, error pages unchanged", async () => {
 		assert.match(await res.text(), /400 Bad Request/);
 	}
 	const unknown = await noteFetch("/sn/api/v57/post/get.json?postId=nope", {
-		token: "mock-channel-token-1657618623",
+		token: "mock-channel-access-token-1657618623",
 	});
 	assert.equal(unknown.status, 404);
 });
@@ -569,7 +704,7 @@ test("proxy (all-mock): Square RPC and note REST pass through", async (t) => {
 		connectPort: proxy.connectPort,
 		ca,
 		path: `/sn/api/v57/post/list.json?chatMid=${SQUARE_CHAT_MID}`,
-		headers: { "x-line-channeltoken": "mock-channel-token-1657618623" },
+		headers: { "x-line-channeltoken": "mock-channel-access-token-1657618623" },
 	});
 	assert.equal(noteRes.status, 200);
 	assert.equal(JSON.parse(noteRes.body.toString()).result.posts.length, 2);

@@ -194,28 +194,63 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   取り消し（NOTIFIED_DESTROY_MESSAGE）は状態とイベントログに反映され、
   `fetchMyEvents` / `fetchSquareChatEvents` で新着として取れる。
   例外は SquareException 形式（404 NOT_FOUND 等）。
-- note mock: channel token発行 `issueChannelToken`（`/CH4`、戻り値
-  `token: "mock-channel-token-<channelId>"`。NOTE=`1655599932` /
-  SQUARE_NOTE=`1657618623`）と note REST JSON。
-  **この契約は linejs-app と取り決めたもので、実サーバーでは未検証。**
-  グループnoteは `/ext/note/nt/api/v57/...`、Square noteは
-  `/sn/api/v57/...` 配下で受ける（`GET /sn` と `GET /ext/note/nt`
-  自体は従来通りエラーページ）。endpointは
+- note mock: channel token発行 `issueChannelToken` /
+  `approveChannelAndIssueChannelToken`（`/CH4`）。戻り値の field1
+  `token: "mock-channel-token-<channelId>"` と field5
+  `channelAccessToken: "mock-channel-access-token-<channelId>"` は
+  別値で、note REST の認証は channelAccessToken の方を使う。
+  グループnoteは **実測で vyline 形式が正**（HOMEチャンネル
+  `1341209850` の channelAccessToken + `homeId` クエリ +
+  `/ext/note/nt/api/v57/{post,comment,like}/...json` で実サーバー
+  一覧が code 0。旧形式 NOTE=`1655599932` + token + `chatMid` は
+  code 401 だったため mock でも弾く）。endpointは
+  `post/list.json?homeId=&sourceType=GROUPHOME&likeLimit=&commentLimit=&showVideoPostsOnly=&postLimit=`
+  （GET、応答 `result:{homeInfo:{homeId},posts:[{post:{postInfo,contents}}]}`
+  新しい順。空なら実測通り `posts` 省略で homeInfo のみ）/
+  `post/get.json?homeId=&postId=`（GET、`result:{post:{postInfo,contents}}`）/
+  `post/create.json?homeId=&sourceType=GROUPHOME&ruid=`
+  `{postInfo:{readPermission:{homeID,type:"ALL",gids:[]}},contents:{text,...},sourceType:"GROUPHOME",relatedContents:{}}` /
+  `post/update.json?homeId=` `{postInfo:{postId,editableContents:["ALL"],readPermission:{homeID}},contents:{text,...}}` /
+  `post/delete.json?homeId=&postId=`（bodyなし、`result:{deleted:true}`）/
+  `comment/getList.json?contentId=&homeId=&sourceType=GROUPHOME_END`（GET、
+  `result:{comments:[{commentId,contentId,commentText,createdTime,authorMid,authorName}]}` 古い順）/
+  `comment/create.json?sourceType=GROUPHOME_END&homeId=`
+  `{commentText,contentId,contentsList:[]}`（`result:{comment:{...}}`）/
+  `like/create.json?homeId=` `{sourceType:"GROUPHOME_END",likeType:"1003",contentId}` /
+  `like/cancel.json?homeId=&sourceType=GROUPHOME_END&contentId=`（bodyなし。
+  いいね・取消とも冪等で `result:{post:{...}}` を返す）。
+  `contents.text` は内部 title/body へ分割（最初の行=title、残り=body、
+  空行区切り想定、1行のみなら body 空）して保持し、返す text は
+  `title+"\n\n"+body`（どちらか空ならある方）で再構成する。
+  postInfo は `{postId,homeId,createdTime,updatedTime,authorMid,
+  authorName,likeCount,likedByMe,commentCount,readPermission,
+  editableContents}`、contents は `{text,textMeta:[],sticonMetas:[],
+  contentsStyle,stickers:[],locations:[],media:[]}`。
+  **author/count 系フィールド名（postInfo の authorMid 等とコメント形）は
+  実サーバー未検証の plausible 形**（実測済みなのは空一覧の
+  homeInfo のみ形状と認証・endpoint 形式）。
+  Square noteは `/sn/api/v57/...` 配下の現行フラットDTO形式を維持
+  （**裏付けなし・実サーバー未検証**。認証だけ
+  `mock-channel-access-token-1657618623` に更新。app が共通抽出で
+  access token を送るため）。endpointは
   `post/list.json?chatMid=` / `post/get.json?postId=`（GET）、
   `post/create.json` `{chatMid,title,body}` /
   `post/update.json` `{postId,title,body}` /
   `post/delete.json` `{postId}` /
-  `post/comment/getList.json?postId=`（GET）/
-  `post/comment/create.json` `{postId,text}` /
-  `post/like/create.json`・`post/like/cancel.json` `{postId}`（POST）。
-  認証は `X-Line-ChannelToken: mock-channel-token-...` 必須
-  （無ければ401 JSON）。応答は `{code:0, message:"ok", result:{...}}`
-  （list=`result.posts` 新しい順、get/create/update/like=`result.post`、
-  comment list=`result.comments` 古い順、comment create=
-  `result.comment` + `result.post`、delete=`result.post` + `deleted:true`）。
+  `comment/getList.json?postId=`（GET）/
+  `comment/create.json` `{postId,text}` /
+  `like/create.json`・`like/cancel.json` `{postId}`（POST。
+  `post/comment/...`・`post/like/...` alias も可）。
   Note形は `{postId, chatMid, title, body, authorMid, authorName,
   createdAt, updatedAt, likeCount, likedByMe, commentCount}`、Comment形は
   `{commentId, postId, authorMid, authorName, text, createdAt}`。
+  両側とも認証は `X-Line-ChannelToken: mock-channel-access-token-...`
+  必須（field1 token や旧チャンネルは401 JSON）。応答 envelope は
+  `{code:0, message:"success"|"ok", result:{...}}`（グループ=
+  "success"、Square="ok"）。未知の homeId/chatMid/post は
+  `{code:<status>, message, result:null}` のエラー envelope
+  （401/400/404、HTTP status = code）。
+  `GET /sn` と `GET /ext/note/nt` 自体は従来通りエラーページ。
   seedはグループchatと SquareChat（メイン雑談）に各2件、コメント・
   いいね付き。Square noteの authorMid は squareMemberMid。
 - shop RPC `/TSHOP4`: `getOwnedProductSummaries` / `getProductByVersion`
@@ -241,7 +276,7 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   （既定ttl 3600秒、トークンは `mock-encrypted-access-<featureType>-<hex>`）。
   OBS（`/obs/*`・`/r/*` のupload/download）は公式クライアント同様、
   通常authTokenを401で拒否する。認証は二択:
-  `x-line-channeltoken: mock-channel-token-...`（channel token経路。
+  `x-line-channeltoken: mock-channel-access-token-...`（channel token経路。
   ある場合はそちらだけを検証し `x-line-access` は無視）か、
   `x-line-access: <発行済み・未失効・期限内のencrypted token>`
   （通常経路は `OBS_GENERAL`、 `playback.obs` は `OBS_VIDEO` で

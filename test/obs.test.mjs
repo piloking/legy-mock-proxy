@@ -191,7 +191,7 @@ test("encrypted access token: issue format, OBS auth, channel route, revoke/retr
 	// Channel-token route: no encrypted token attached (official
 	// behavior); an invalid channel token is 401 even alongside a
 	// valid encrypted token.
-	const channel = { "x-line-channeltoken": "mock-channel-token-1657618623" };
+	const channel = { "x-line-channeltoken": "mock-channel-access-token-1657618623" };
 	assert.equal((await download(channel)).status, 200, "channel token download");
 	assert.equal((await upload(channel)).status, 200, "channel token upload");
 	assert.equal(

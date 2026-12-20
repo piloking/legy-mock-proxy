@@ -8,11 +8,12 @@
 //   token refresh. Square RPC on /SQ1 (joined squares/chats, members,
 //   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend)
 //   and channel-token issue on /CH4 are included.
-// - Note REST JSON mock under /ext/note/nt/api/v57/... (group note) and
-//   /sn/api/v57/... (square note), gated by a mock channel token. This
-//   contract is defined with linejs-app and is NOT verified against the
-//   real server; GET /sn and GET /ext/note/nt keep the measured error
-//   pages.
+// - Note REST JSON mock: group note under /ext/note/nt/api/v57/... in
+//   the vyline form measured on the real server (HOME channel
+//   1341209850 channelAccessToken + homeId query; author/count field
+//   names still unverified), square note under /sn/api/v57/... in the
+//   flat DTO contract defined with linejs-app (NOT verified). GET /sn
+//   and GET /ext/note/nt keep the measured error pages.
 // - /enc speaks the LEGY encrypted transport with a mock RSA keypair.
 // - /obs/* and /r/* mock OBS upload/download, gated like the official
 //   clients: x-line-channeltoken (channel-token route) or an issued,
@@ -65,6 +66,8 @@ import {
 /** @typedef {import("./types.mjs").MockNoteComment} MockNoteComment */
 /** @typedef {import("./types.mjs").NoteDto} NoteDto */
 /** @typedef {import("./types.mjs").NoteCommentDto} NoteCommentDto */
+/** @typedef {import("./types.mjs").GroupNotePostDto} GroupNotePostDto */
+/** @typedef {import("./types.mjs").GroupNoteCommentDto} GroupNoteCommentDto */
 
 /**
  * @typedef {object} MockOptions
@@ -214,8 +217,10 @@ const SHOP_PACKAGES = [
 	{ id: "mock-emoji-1", name: "モックLINE絵文字", sticonIds: ["1", "2", "3", "4", "5", "6", "7", "8"] },
 ];
 
-// Note channel ids (group note / square note).
-export const NOTE_CHANNEL_ID = "1655599932";
+// Note channel ids: group note goes through the HOME channel
+// (measured; the old NOTE channel 1655599932 answers code 401),
+// square note keeps its channel (unverified).
+export const NOTE_CHANNEL_ID = "1341209850";
 export const SQUARE_NOTE_CHANNEL_ID = "1657618623";
 
 // Encrypted access token (acquireEncryptedAccessToken, /S4): the real
@@ -2330,8 +2335,15 @@ export class LegyMock {
 			// issueChannelToken_args { 1: channelId } at the top level.
 			const channelId = String(typeof arg1 === "string" ? arg1 : (arg1?.[1] ?? ""));
 			if (!channelId) return this.#channelException(0, "mock: channelId required");
+			// Field 1 (token) and field 5 (channelAccessToken) are
+			// distinct values on the real server; note REST and OBS
+			// authenticate with the channelAccessToken. Both
+			// issueChannelToken and approveChannelAndIssueChannelToken
+			// share this path.
 			const token = `mock-channel-token-${channelId}`;
+			const channelAccessToken = `mock-channel-access-token-${channelId}`;
 			this.state.channelTokens.add(token);
+			this.state.channelTokens.add(channelAccessToken);
 			return {
 				fields: [
 					[
@@ -2342,7 +2354,7 @@ export class LegyMock {
 							[11, 2, `mock-channel-obs-token-${channelId}`],
 							[10, 3, Date.now() + 3600000],
 							[11, 4, `mock-channel-refresh-token-${channelId}`],
-							[11, 5, token],
+							[11, 5, channelAccessToken],
 						],
 					],
 				],
@@ -2663,7 +2675,7 @@ export class LegyMock {
 	#obsAuth(req, path) {
 		const channelToken = headerValue(req.headers["x-line-channeltoken"]);
 		if (channelToken !== undefined) {
-			return /^mock-channel-(obs-)?token-.+$/.test(channelToken)
+			return /^mock-channel-(obs-|access-)?token-.+$/.test(channelToken)
 				? { ok: true, kind: "channel" }
 				: { ok: false, reason: "invalid channel token" };
 		}
@@ -2889,15 +2901,26 @@ export class LegyMock {
 	}
 
 	// ---------- Note REST JSON mock ----------
-	// Contract shared with linejs-app, NOT verified against the real
-	// server: group note under /ext/note/nt/api/v57/, square note under
-	// /sn/api/v57/. GET /sn and GET /ext/note/nt themselves keep the
-	// measured error pages (handled in #handle before this routing).
-	// Auth: X-Line-ChannelToken: mock-channel-token-<channelId>
-	// (NOTE=1655599932 / SQUARE_NOTE=1657618623, issued via /CH4
-	// issueChannelToken). Envelope: { code, message, result }.
+	// Group note (/ext/note/nt/api/v57/...): vyline form, measured on
+	// the real server (list returned code 0): HOME channel 1341209850,
+	// its channelAccessToken in X-Line-ChannelToken, homeId query, and
+	// {post,comment,like}/... endpoints. The old form (NOTE channel
+	// 1655599932 + field-1 token + chatMid) measured code 401 there and
+	// is rejected here. The author/count field names in postInfo and
+	// the comment shape are plausible but NOT verified (only the empty
+	// list shape homeInfo-only was measured).
+	// Square note (/sn/api/v57/...): flat DTO contract shared with
+	// linejs-app, NOT verified against the real server; only the auth
+	// token follows the group side (channelAccessToken of 1657618623,
+	// because the app extracts it the same way for both).
+	// GET /sn and GET /ext/note/nt themselves keep the measured error
+	// pages (handled in #handle before this routing).
+	// Envelope: { code, message, result }; errors use the HTTP status
+	// as code with result null (401 auth / 400 missing param / 404
+	// unknown homeId, chatMid or post).
 
-	/** @param {MockNote} note @returns {NoteDto} */
+	/** Flat note DTO (Square note REST + admin state).
+	 * @param {MockNote} note @returns {NoteDto} */
 	#noteDto(note) {
 		return {
 			postId: note.postId,
@@ -2914,7 +2937,8 @@ export class LegyMock {
 		};
 	}
 
-	/** @param {MockNoteComment} comment @returns {NoteCommentDto} */
+	/** Flat comment DTO (Square note REST + admin state).
+	 * @param {MockNoteComment} comment @returns {NoteCommentDto} */
 	#noteCommentDto(comment) {
 		return {
 			commentId: comment.commentId,
@@ -2923,6 +2947,65 @@ export class LegyMock {
 			authorName: comment.authorName,
 			text: comment.text,
 			createdAt: comment.createdAt,
+		};
+	}
+
+	/** vyline group-note post: { postInfo, contents }. The internal
+	 * title/body pair is rejoined into contents.text.
+	 * @param {MockNote} note @returns {GroupNotePostDto} */
+	#groupNotePost(note) {
+		return {
+			postInfo: {
+				postId: note.postId,
+				homeId: note.chatMid,
+				createdTime: note.createdAt,
+				updatedTime: note.updatedAt,
+				authorMid: note.authorMid,
+				authorName: note.authorName,
+				likeCount: note.likedBy.length,
+				likedByMe: note.likedBy.includes(SELF_MID),
+				commentCount: note.comments.length,
+				readPermission: { homeID: note.chatMid, type: "ALL", gids: [] },
+				editableContents: ["ALL"],
+			},
+			contents: {
+				text: note.title && note.body
+					? `${note.title}\n\n${note.body}`
+					: note.title || note.body,
+				textMeta: [],
+				sticonMetas: [],
+				contentsStyle: note.contentsStyle ?? "DEFAULT",
+				stickers: [],
+				locations: [],
+				media: [],
+			},
+		};
+	}
+
+	/** vyline group-note comment.
+	 * @param {MockNoteComment} comment @returns {GroupNoteCommentDto} */
+	#groupNoteCommentDto(comment) {
+		return {
+			commentId: comment.commentId,
+			contentId: comment.postId,
+			commentText: comment.text,
+			createdTime: comment.createdAt,
+			authorMid: comment.authorMid,
+			authorName: comment.authorName,
+		};
+	}
+
+	/** Split vyline contents.text into the internal title/body pair:
+	 * first line is the title, the rest (minus one blank separator
+	 * line) is the body; a single line leaves the body empty.
+	 * @param {string} text @returns {{ title: string, body: string }} */
+	#splitNoteText(text) {
+		const nl = text.indexOf("\n");
+		if (nl === -1) return { title: text, body: "" };
+		const rest = text.slice(nl + 1);
+		return {
+			title: text.slice(0, nl),
+			body: rest.startsWith("\n") ? rest.slice(1) : rest,
 		};
 	}
 
@@ -2941,32 +3024,159 @@ export class LegyMock {
 
 	/** @param {import("node:http").IncomingMessage} req @param {URL} url @param {string} path @param {Buffer} body @param {SendJsonFn} sendJson */
 	#noteApi(req, url, path, body, sendJson) {
-		const prefix = path.startsWith("/sn/api/") ? "/sn" : "/ext/note/nt";
-		// Accept both /api/v57/comment|like/... (VoomEndpoints form, used by
-		// linejs-app adapter) and /api/v57/post/comment|like/... aliases.
-		const endpoint = path
-			.slice(prefix.length)
-			.replace("/api/v57/post/comment/", "/api/v57/comment/")
-			.replace("/api/v57/post/like/", "/api/v57/like/");
-		const token = req.headers["x-line-channeltoken"];
-		if (!token || !String(token).startsWith("mock-channel-token-")) {
+		const isSquare = path.startsWith("/sn/api/");
+		const prefix = isSquare ? "/sn" : "/ext/note/nt";
+		let endpoint = path.slice(prefix.length);
+		if (isSquare) {
+			// Square only: accept both /api/v57/comment|like/... and
+			// the /api/v57/post/comment|like/... aliases.
+			endpoint = endpoint
+				.replace("/api/v57/post/comment/", "/api/v57/comment/")
+				.replace("/api/v57/post/like/", "/api/v57/like/");
+		}
+		// Both sides authenticate with the channelAccessToken (field 5
+		// of the channel-token response), never the field-1 token.
+		const expected = `mock-channel-access-token-${isSquare ? SQUARE_NOTE_CHANNEL_ID : NOTE_CHANNEL_ID}`;
+		if (headerValue(req.headers["x-line-channeltoken"]) !== expected) {
 			return sendJson(401, { code: 401, message: "unauthorized", result: null });
 		}
-		const ok = (result) => sendJson(200, { code: 0, message: "ok", result });
+		const ok = (result) =>
+			sendJson(200, { code: 0, message: isSquare ? "ok" : "success", result });
 		const fail = (status, message) => sendJson(status, { code: status, message, result: null });
-		const S = this.state;
-		const findNote = (postId) => S.notes.find((n) => n.postId === postId);
 		let input = {};
-		if (req.method === "POST") {
+		if (req.method === "POST" && body.length > 0) {
 			try {
-				input = JSON.parse(body.toString() || "{}");
+				input = JSON.parse(body.toString());
 			} catch {
 				return fail(400, "invalid JSON body");
 			}
 		}
+		const ctx = { method: req.method, endpoint, url, input, ok, fail };
+		return isSquare ? this.#squareNoteApi(ctx) : this.#groupNoteApi(ctx);
+	}
+
+	/** Group note REST (vyline form). homeId is the group chatMid.
+	 * @param {{ method: string, endpoint: string, url: URL, input: any,
+	 *   ok: (result: any) => void, fail: (status: number, message: string) => void }} ctx */
+	#groupNoteApi({ method, endpoint, url, input, ok, fail }) {
+		const S = this.state;
+		const homeId = url.searchParams.get("homeId");
+		if (!homeId) return fail(400, "homeId required");
+		if (!this.#chatOf(homeId)) return fail(404, "home not found");
+		/** Note in this home, or undefined (unknown postId/contentId). */
+		const findNote = (postId) =>
+			S.notes.find((n) => n.postId === postId && n.chatMid === homeId);
+
+		switch (`${method} ${endpoint}`) {
+			case "GET /api/v57/post/list.json": {
+				// likeLimit / commentLimit / showVideoPostsOnly are
+				// accepted and ignored (no embedded likes/comments).
+				let posts = S.notes
+					.filter((n) => n.chatMid === homeId)
+					.sort((a, b) => b.createdAt - a.createdAt);
+				const postLimit = Number(url.searchParams.get("postLimit"));
+				if (Number.isInteger(postLimit) && postLimit > 0) {
+					posts = posts.slice(0, postLimit);
+				}
+				// Measured empty list: homeInfo only, posts omitted.
+				return ok({
+					homeInfo: { homeId },
+					...(posts.length
+						? { posts: posts.map((n) => ({ post: this.#groupNotePost(n) })) }
+						: {}),
+				});
+			}
+			case "GET /api/v57/post/get.json": {
+				const note = findNote(url.searchParams.get("postId"));
+				if (!note) return fail(404, "post not found");
+				return ok({ post: this.#groupNotePost(note) });
+			}
+			case "POST /api/v57/post/create.json": {
+				const now = Date.now();
+				const note = {
+					postId: `mock-note-${++S.noteSeq}`,
+					chatMid: homeId,
+					...this.#splitNoteText(String(input.contents?.text ?? "")),
+					...this.#noteAuthorFor(homeId),
+					createdAt: now,
+					updatedAt: now,
+					likedBy: [],
+					comments: [],
+					...(typeof input.contents?.contentsStyle === "string"
+						? { contentsStyle: input.contents.contentsStyle }
+						: {}),
+				};
+				S.notes.push(note);
+				return ok({ post: this.#groupNotePost(note) });
+			}
+			case "POST /api/v57/post/update.json": {
+				const note = findNote(input.postInfo?.postId);
+				if (!note) return fail(404, "post not found");
+				if (input.contents?.text !== undefined) {
+					Object.assign(note, this.#splitNoteText(String(input.contents.text)));
+				}
+				if (typeof input.contents?.contentsStyle === "string") {
+					note.contentsStyle = input.contents.contentsStyle;
+				}
+				note.updatedAt = Date.now();
+				return ok({ post: this.#groupNotePost(note) });
+			}
+			case "POST /api/v57/post/delete.json": {
+				const postId = url.searchParams.get("postId");
+				const idx = S.notes.findIndex(
+					(n) => n.postId === postId && n.chatMid === homeId,
+				);
+				if (idx === -1) return fail(404, "post not found");
+				S.notes.splice(idx, 1);
+				return ok({ deleted: true });
+			}
+			case "GET /api/v57/comment/getList.json": {
+				const note = findNote(url.searchParams.get("contentId"));
+				if (!note) return fail(404, "post not found");
+				const comments = [...note.comments]
+					.sort((a, b) => a.createdAt - b.createdAt)
+					.map((c) => this.#groupNoteCommentDto(c));
+				return ok({ comments });
+			}
+			case "POST /api/v57/comment/create.json": {
+				const note = findNote(input.contentId);
+				if (!note) return fail(404, "post not found");
+				const comment = {
+					commentId: `mock-note-comment-${++S.noteCommentSeq}`,
+					postId: note.postId,
+					...this.#noteAuthorFor(note.chatMid),
+					text: String(input.commentText ?? ""),
+					createdAt: Date.now(),
+				};
+				note.comments.push(comment);
+				return ok({ comment: this.#groupNoteCommentDto(comment) });
+			}
+			case "POST /api/v57/like/create.json": {
+				const note = findNote(input.contentId);
+				if (!note) return fail(404, "post not found");
+				if (!note.likedBy.includes(SELF_MID)) note.likedBy.push(SELF_MID);
+				return ok({ post: this.#groupNotePost(note) });
+			}
+			case "POST /api/v57/like/cancel.json": {
+				const note = findNote(url.searchParams.get("contentId"));
+				if (!note) return fail(404, "post not found");
+				note.likedBy = note.likedBy.filter((mid) => mid !== SELF_MID);
+				return ok({ post: this.#groupNotePost(note) });
+			}
+			default:
+				return fail(404, `unknown note endpoint: ${method} ${endpoint}`);
+		}
+	}
+
+	/** Square note REST (flat DTO form, unverified; see header note).
+	 * @param {{ method: string, endpoint: string, url: URL, input: any,
+	 *   ok: (result: any) => void, fail: (status: number, message: string) => void }} ctx */
+	#squareNoteApi({ method, endpoint, url, input, ok, fail }) {
+		const S = this.state;
+		const findNote = (postId) => S.notes.find((n) => n.postId === postId);
 		const postId = input.postId ?? url.searchParams.get("postId");
 
-		switch (`${req.method} ${endpoint}`) {
+		switch (`${method} ${endpoint}`) {
 			case "GET /api/v57/post/list.json": {
 				const chatMid = url.searchParams.get("chatMid");
 				if (!chatMid) return fail(400, "chatMid required");
@@ -3051,7 +3261,7 @@ export class LegyMock {
 			}
 			default:
 				if (endpoint.startsWith("/api/v57/post/")) {
-					return fail(404, `unknown note endpoint: ${req.method} ${endpoint}`);
+					return fail(404, `unknown note endpoint: ${method} ${endpoint}`);
 				}
 				return fail(404, "not found");
 		}

@@ -166,6 +166,7 @@
  * @property {number} updatedAt
  * @property {string[]} likedBy user mids
  * @property {MockNoteComment[]} comments
+ * @property {string} [contentsStyle] vyline contents.contentsStyle, echoed when sent
  */
 
 /**
@@ -179,7 +180,8 @@
  */
 
 /**
- * Note REST wire shape (contract with linejs-app, not linejs-types).
+ * Square note REST wire shape (flat DTO contract with linejs-app,
+ * not linejs-types, not verified against the real server).
  * @typedef {object} NoteDto
  * @property {string} postId
  * @property {string} chatMid
@@ -196,6 +198,32 @@
 
 /**
  * @typedef {MockNoteComment} NoteCommentDto
+ */
+
+/**
+ * Group note REST wire shape (vyline form measured on the real
+ * server; author/count field names are plausible, unverified).
+ * contents.text is title + "\n\n" + body (either side may be empty).
+ * @typedef {object} GroupNotePostDto
+ * @property {{ postId: string, homeId: string, createdTime: number,
+ *   updatedTime: number, authorMid: string, authorName: string,
+ *   likeCount: number, likedByMe: boolean, commentCount: number,
+ *   readPermission: { homeID: string, type: string, gids: string[] },
+ *   editableContents: string[] }} postInfo
+ * @property {{ text: string, textMeta: any[], sticonMetas: any[],
+ *   contentsStyle: string, stickers: any[], locations: any[],
+ *   media: any[] }} contents
+ */
+
+/**
+ * Group note comment wire shape (vyline form, field names unverified).
+ * @typedef {object} GroupNoteCommentDto
+ * @property {string} commentId
+ * @property {string} contentId postId of the commented post
+ * @property {string} commentText
+ * @property {number} createdTime
+ * @property {string} authorMid
+ * @property {string} authorName
  */
 
 /**
