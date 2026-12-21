@@ -595,6 +595,118 @@ export class LegyMock {
 		return message;
 	}
 
+	/** Chat mid a Talk message belongs to (1:1 = the peer mid).
+	 * @param {MockMessage} m @returns {string} */
+	#talkChatMidOf(m) {
+		return m.toType === 0 ? (m.from === SELF_MID ? m.to : m.from) : m.to;
+	}
+
+	/**
+	 * Push a Talk reaction operation in the real wire format (APK
+	 * 26.18.2 is8/m4 139 / is8/l2 140, parser ms8/b$a):
+	 * param1 = messageId, param2 = JSON {"chatMid", "curr"?}
+	 * (curr absent = cancelled; curr.predefinedReactionType = int,
+	 * curr.paidReactionType = {productId, emojiId, resourceType:
+	 * "STATIC"|"ANIMATION", version}), param3 = reactor mid (140
+	 * only; 139 is own).
+	 * @param {MockMessage} m @param {string} actorMid
+	 * @param {object | null} curr
+	 * @returns {MockOperation}
+	 */
+	#pushTalkReaction(m, actorMid, curr) {
+		const own = actorMid === SELF_MID;
+		return this.#pushOperation({
+			type: own ? 139 : 140, // SEND_REACTION / NOTIFIED_SEND_REACTION
+			param1: m.id,
+			param2: JSON.stringify({
+				chatMid: this.#talkChatMidOf(m),
+				...(curr ? { curr } : {}),
+			}),
+			param3: own ? undefined : actorMid,
+		});
+	}
+
+	/**
+	 * Inject a Talk reaction from another user (admin API / tests):
+	 * mutates the stored message's reactions (mid-keyed replace, so
+	 * history fetches agree) and pushes NOTIFIED_SEND_REACTION
+	 * (140) -- or SEND_REACTION (139) when from = self.
+	 * @param {{ from?: string, to?: string, messageId?: string,
+	 *   reactionType?: number | string, paid?: { productId: string,
+	 *   emojiId: string, resourceType?: number | string,
+	 *   version?: number }, cancel?: boolean }} [input]
+	 *   from = reactor mid (default: the peer / first other member),
+	 *   to = chatMid (default: chat of the latest message),
+	 *   messageId = target (default: latest in chat),
+	 *   reactionType = MessageReactionType number or name
+	 *   (default "LOVE"; 1/"UNDO"/0 or cancel:true removes),
+	 *   paid = PaidReaction instead of a predefined type.
+	 * @returns {{ chatMid: string, messageId: string, from: string,
+	 *   revision: number }}
+	 */
+	injectReaction({ from, to, messageId, reactionType = "LOVE", paid, cancel } = {}) {
+		let message;
+		if (messageId) {
+			message = this.state.messages.find((m) => m.id === String(messageId));
+		} else if (to) {
+			message = this.#messagesIn(to).at(-1);
+		} else {
+			message = this.state.messages.at(-1);
+		}
+		if (!message) throw new Error("inject-reaction: no target message");
+		const chatMid = this.#talkChatMidOf(message);
+		let actorMid = from;
+		if (!actorMid) {
+			const chat = this.#chatOf(chatMid);
+			actorMid = chat?.memberMids?.find((m) => m !== SELF_MID)
+				?? (message.from !== SELF_MID ? message.from : this.state.friends[0].mid);
+		}
+		const typeNum = typeof reactionType === "number"
+			? reactionType
+			: { ALL: 0, UNDO: 1, NICE: 2, LOVE: 3, FUN: 4, AMAZING: 5, SAD: 6, OMG: 7 }[reactionType];
+		if (!paid && typeNum === undefined) {
+			throw new Error(`inject-reaction: unknown reactionType ${reactionType}`);
+		}
+		const removing = cancel || (!paid && typeNum <= 1);
+		message.reactions = (message.reactions ?? []).filter(
+			(r) => r.fromUserMid !== actorMid,
+		);
+		let curr = null;
+		if (!removing && paid) {
+			const resourceType = paid.resourceType === "ANIMATION" || paid.resourceType === 2
+				? 2
+				: 1;
+			message.reactions.push({
+				fromUserMid: actorMid,
+				atMillis: Date.now(),
+				reactionType: 0,
+				paidReactionType: {
+					productId: String(paid.productId),
+					emojiId: String(paid.emojiId),
+					resourceType,
+					version: Number(paid.version ?? 1),
+				},
+			});
+			curr = {
+				paidReactionType: {
+					productId: String(paid.productId),
+					emojiId: String(paid.emojiId),
+					resourceType: resourceType === 2 ? "ANIMATION" : "STATIC",
+					version: Number(paid.version ?? 1),
+				},
+			};
+		} else if (!removing) {
+			message.reactions.push({
+				fromUserMid: actorMid,
+				atMillis: Date.now(),
+				reactionType: typeNum,
+			});
+			curr = { predefinedReactionType: typeNum };
+		}
+		const op = this.#pushTalkReaction(message, actorMid, curr);
+		return { chatMid, messageId: message.id, from: actorMid, revision: op.revision };
+	}
+
 	/** Inject an incoming message (admin API / tests). */
 	/** @param {{ from?: string, to?: string, text?: string, contentType?: number,
 	 *   contentMetadata?: Record<string, string>, e2ee?: boolean }} input
@@ -793,6 +905,85 @@ export class LegyMock {
 			sMemberMid: readerMid,
 		});
 		return { squareChatMid: chatMid, sMemberMid: readerMid, messageId: upTo };
+	}
+
+	/**
+	 * Inject a Square reaction from another member (admin API /
+	 * tests): mutates the stored message's reactions and pushes
+	 * NOTIFIED_UPDATE_MESSAGE_STATUS (46, aggregate
+	 * SquareMessageReactionStatus -- the sync path) plus
+	 * NOTIFICATION_MESSAGE_REACTION (47, notification payload with
+	 * reactorName only, no mid). Pass `events` to push a subset,
+	 * e.g. [47] alone checks clients do not double-count it.
+	 * @param {{ from?: string, to?: string, messageId?: string,
+	 *   reactionType?: number | string, cancel?: boolean,
+	 *   events?: number[] }} [input]
+	 *   from = reactor squareMemberMid or user mid (default: first
+	 *   other member), to = squareChatMid (default: first chat),
+	 *   messageId = target (default: latest in chat),
+	 *   reactionType = number or name (default "LOVE";
+	 *   1/"UNDO"/0 or cancel:true removes).
+	 * @returns {{ squareChatMid: string, messageId: string,
+	 *   from: string, squareEventSeq: number, pushedTypes: number[] }}
+	 */
+	injectSquareReaction({ from, to, messageId, reactionType = "LOVE", cancel, events } = {}) {
+		const chatMid = to ?? this.state.squareChats[0]?.squareChatMid;
+		const chat = this.#squareChatOf(chatMid);
+		if (!chat) throw new Error(`unknown squareChatMid: ${chatMid}`);
+		let reactorMid = from;
+		if (!reactorMid) {
+			reactorMid = chat.memberMids.find((m) => !this.#isSelfSquareMember(m));
+		} else if (reactorMid.startsWith("u")) {
+			reactorMid =
+				this.state.squareMembers.find(
+					(m) => m.squareMid === chat.squareMid && m.userMid === reactorMid,
+				)?.squareMemberMid ?? reactorMid;
+		}
+		if (!reactorMid) throw new Error(`no reactor member in square chat: ${chatMid}`);
+		const messages = this.#squareMessagesIn(chatMid);
+		const message = messageId
+			? messages.find((m) => m.id === String(messageId))
+			: messages.at(-1);
+		if (!message) throw new Error(`no target message in square chat: ${chatMid}`);
+		const typeNum = typeof reactionType === "number"
+			? reactionType
+			: { ALL: 0, UNDO: 1, NICE: 2, LOVE: 3, FUN: 4, AMAZING: 5, SAD: 6, OMG: 7 }[reactionType];
+		if (typeNum === undefined) {
+			throw new Error(`inject-square-reaction: unknown reactionType ${reactionType}`);
+		}
+		const removing = cancel || typeNum <= 1;
+		message.reactions = (message.reactions ?? []).filter(
+			(r) => r.fromUserMid !== reactorMid,
+		);
+		if (!removing) {
+			message.reactions.push({
+				fromUserMid: reactorMid,
+				atMillis: Date.now(),
+				reactionType: typeNum,
+			});
+		}
+		const types = [...new Set(events ?? [46, 47])];
+		for (const type of types) {
+			this.#pushSquareEvent({
+				type,
+				squareChatMid: chatMid,
+				squareMid: chat.squareMid,
+				messageId: message.id,
+				// Snapshot for the 46 status encode (counts/myReaction
+				// are derived from it at encode time).
+				message,
+				reactorName: this.#senderDisplayName(reactorMid),
+				reactionType: removing ? 1 : typeNum,
+				messageText: message.text,
+			});
+		}
+		return {
+			squareChatMid: chatMid,
+			messageId: message.id,
+			from: reactorMid,
+			squareEventSeq: this.state.squareEventSeq,
+			pushedTypes: types,
+		};
 	}
 
 	// ---------- chat-detail event injection ----------
@@ -1557,6 +1748,56 @@ export class LegyMock {
 					],
 				];
 				break;
+			case 46: // NOTIFIED_UPDATE_MESSAGE_STATUS -> payload fid 44
+				// { squareChatMid, messageId, messageStatus {
+				//   squareChatMid, globalMessageId, type =
+				//   MESSAGE_REACTION (1), contents {
+				//   messageReactionStatus }, publishedAt } }
+				payload = [
+					[
+						12,
+						44,
+						[
+							[11, 1, ev.squareChatMid],
+							[11, 2, ev.messageId],
+							[
+								12,
+								3,
+								[
+									[11, 1, ev.squareChatMid],
+									[11, 2, ev.messageId],
+									[8, 3, 1], // MessageStatusType.MESSAGE_REACTION
+									[
+										12,
+										4,
+										[[12, 1, m ? this.#reactionStatusFields(m) : undefined]],
+									],
+									[10, 5, ev.createdTime],
+								],
+							],
+						],
+					],
+				];
+				break;
+			case 47: { // NOTIFICATION_MESSAGE_REACTION -> payload fid 45
+				// Notification payload: no reactor mid, name only.
+				const chat = this.#squareChatOf(ev.squareChatMid);
+				payload = [
+					[
+						12,
+						45,
+						[
+							[11, 1, ev.squareChatMid],
+							[11, 2, ev.messageId],
+							[11, 3, chat?.name],
+							[11, 4, ev.reactorName],
+							[11, 6, ev.messageText],
+							[8, 7, ev.reactionType],
+						],
+					],
+				];
+				break;
+			}
 			default:
 				payload = [];
 		}
@@ -2174,7 +2415,18 @@ export class LegyMock {
 				} else if (reactionType !== 1) {
 					m.reactions.push({ fromUserMid: SELF_MID, atMillis: Date.now(), reactionType });
 				}
-				this.#pushOperation({ type: 139, param1: m.to, param2: m.id });
+				this.#pushTalkReaction(m, SELF_MID, paid
+					? {
+							paidReactionType: {
+								productId: String(paid[1] ?? ""),
+								emojiId: String(paid[2] ?? ""),
+								resourceType: (paid[3] ?? 1) === 2 ? "ANIMATION" : "STATIC",
+								version: Number(paid[4] ?? 1),
+							},
+						}
+					: reactionType !== 1
+						? { predefinedReactionType: reactionType }
+						: null);
 				return { fields: [] };
 			}
 			case "cancelReaction": {
@@ -2183,7 +2435,7 @@ export class LegyMock {
 				const m = S.messages.find((x) => x.id === messageId);
 				if (!m) return { exception: [64, "mock: MESSAGE_NOT_FOUND"] };
 				m.reactions = (m.reactions ?? []).filter((r) => r.fromUserMid !== SELF_MID);
-				this.#pushOperation({ type: 139, param1: m.to, param2: m.id });
+				this.#pushTalkReaction(m, SELF_MID, null);
 				return { fields: [] };
 			}
 			case "sync": {
@@ -4356,6 +4608,24 @@ export class LegyMock {
 				const input = JSON.parse(body.toString() || "{}");
 				const read = this.injectSquareRead(input);
 				return sendJson(200, { ok: true, ...read, squareEventSeq: S.squareEventSeq });
+			} catch (err) {
+				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
+			}
+		}
+		// Reaction injection (see injectReaction /
+		// injectSquareReaction): mutate stored reactions + push
+		// 140 (Talk) / 46+47 (Square).
+		if (
+			req.method === "POST" &&
+			(path === "/__mock__/inject-reaction" ||
+				path === "/__mock__/inject-square-reaction")
+		) {
+			try {
+				const input = JSON.parse(body.toString() || "{}");
+				const result = path === "/__mock__/inject-reaction"
+					? this.injectReaction(input)
+					: this.injectSquareReaction(input);
+				return sendJson(200, { ok: true, ...result });
 			} catch (err) {
 				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
 			}

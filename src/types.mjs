@@ -176,6 +176,9 @@
  * @property {boolean} [notificationForMessage] for NOTIFIED_UPDATE_SQUARE_CHAT_MEMBER (14)
  * @property {string} [updatedChatName] for NOTIFIED_UPDATE_SQUARE_CHAT_PROFILE_NAME (30)
  * @property {string} [editorMid] squareMemberMid of the editor (30/31)
+ * @property {string} [reactorName] for NOTIFICATION_MESSAGE_REACTION (47)
+ * @property {number} [reactionType] MessageReactionType numeric, for (47)
+ * @property {string} [messageText] for NOTIFICATION_MESSAGE_REACTION (47)
  */
 
 /**
