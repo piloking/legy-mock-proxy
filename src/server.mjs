@@ -33,6 +33,13 @@
 //   is rejected with 401. Seed objects are the one exemption (direct
 //   <img> fetch cannot attach headers). /stickers/* serves sticker
 //   placeholder images for <img> tags.
+// - Chat-detail event injection (CHAT-DETAIL-EVENTS.md): admin APIs
+//   mutate chat/contact/SquareChat detail state and push the matching
+//   Talk operation (121/122/49/...) or SquareEvent (12/13/14/30/31)
+//   into the sync / fetchMyEvents logs, so clients can be checked for
+//   event-driven name/pin/mute/memberCount updates. The request log
+//   records getChats/getContacts/getNotificationSettings batch sizes
+//   for TTL-burst assertions.
 // - No CORS headers anywhere: same-origin access is the point. Admin APIs
 //   under /__mock__/ are the only JSON endpoints.
 //
@@ -133,6 +140,7 @@ import {
  *   encryptedAccessTokens: Map<string, EncryptedAccessTokenEntry>,
  *   encryptedAccessTokenIssueCount: number,
  *   encryptedAccessTokenTtlSeconds: number,
+ *   notificationSettings: Map<string, boolean>,
  * }} MockState
  */
 
@@ -408,6 +416,8 @@ export class LegyMock {
 			encryptedAccessTokens: new Map(), // token -> entry (never logged)
 			encryptedAccessTokenIssueCount: 0,
 			encryptedAccessTokenTtlSeconds: DEFAULT_ENCRYPTED_ACCESS_TOKEN_TTL_SECONDS,
+			// 1:1 chat mute by peer mid (getNotificationSettings).
+			notificationSettings: new Map(),
 		};
 		for (const sq of seed.squares) {
 			this.#pushSquareEvent({
@@ -525,6 +535,21 @@ export class LegyMock {
 		if (name === "getSquareBot") {
 			// GetSquareBotRequest.botMid is field 1 of the req struct.
 			return { botMid: args?.[1]?.[1] };
+		}
+		if (name === "getChats") {
+			// Batch-size evidence for detail-refresh QA: a TTL expiry
+			// must arrive as a few 100-chat batches, not one request
+			// per chat. Mock mids only, no tokens.
+			const chatMids = args?.[1]?.[1] ?? [];
+			return { chatMidCount: chatMids.length, chatMids: [...chatMids] };
+		}
+		if (name === "getContacts" || name === "getContactsV2" || name === "getContactsV3") {
+			const mids = args?.[2] ?? args?.[1]?.[1] ?? [];
+			return { contactMidCount: mids.length };
+		}
+		if (name === "getNotificationSettings") {
+			const chatMids = args?.[1]?.[1] ?? [];
+			return { chatMidCount: chatMids.length, chatMids: [...chatMids] };
 		}
 		return {};
 	}
@@ -770,6 +795,174 @@ export class LegyMock {
 		return { squareChatMid: chatMid, sMemberMid: readerMid, messageId: upTo };
 	}
 
+	// ---------- chat-detail event injection ----------
+	// Talk detail operations carry no new values (param1 = chatMid
+	// only), so injection = mutate the mock state a later getChats /
+	// getContacts / getNotificationSettings will return, then push
+	// the operation into the sync log. Square detail events carry
+	// the new values in the payload; state is mutated to match so
+	// refetches (getSquareChat after a type-31 icon signal) agree.
+
+	/**
+	 * Push a raw Talk operation (admin API / tests). Covers the
+	 * membership ops 123-133, SEND_CHAT_REMOVED (41),
+	 * SEND_CHAT_HIDDEN (137), JOIN/LEAVE (60/61),
+	 * CHAT_META_SYNC_ALL (138), UPDATE_ROOM (80), ... Params follow
+	 * CHAT-DETAIL-EVENTS.md; multiple mids are \x1e-separated
+	 * (pass an array to join them).
+	 * @param {{ type: number, param1?: string, param2?: string | string[],
+	 *   param3?: string | string[] }} input
+	 * @returns {MockOperation}
+	 */
+	injectOperation({ type, param1, param2, param3 }) {
+		if (!Number.isInteger(type)) throw new Error("inject-operation: type (number) is required");
+		const join = (v) => (Array.isArray(v) ? v.join("\x1e") : v);
+		return this.#pushOperation({
+			type,
+			param1,
+			param2: join(param2),
+			param3: join(param3),
+		});
+	}
+
+	/**
+	 * Mutate a group/room chat's detail and push UPDATE_CHAT (121,
+	 * own change) or NOTIFIED_UPDATE_CHAT (122, default). The next
+	 * getChats for this chat returns the new name/icon/pin/mute.
+	 * @param {{ chatMid?: string, type?: number, chatName?: string,
+	 *   picturePath?: string, notificationDisabled?: boolean,
+	 *   favoriteTimestamp?: number, memberMids?: string[],
+	 *   inviteeMids?: string[] }} [input]
+	 * @returns {{ chatMid: string, revision: number }}
+	 */
+	injectChatDetail({
+		chatMid,
+		type = 122,
+		chatName,
+		picturePath,
+		notificationDisabled,
+		favoriteTimestamp,
+		memberMids,
+		inviteeMids,
+	} = {}) {
+		const chat = chatMid
+			? this.#chatOf(chatMid)
+			: this.state.chats.find((c) => c.type === 0);
+		if (!chat) throw new Error(`unknown chatMid: ${chatMid}`);
+		if (chatName !== undefined) chat.chatName = chatName;
+		if (picturePath !== undefined) chat.picturePath = picturePath;
+		if (notificationDisabled !== undefined) {
+			chat.notificationDisabled = notificationDisabled;
+		}
+		if (favoriteTimestamp !== undefined) {
+			chat.favoriteTimestamp = favoriteTimestamp;
+		}
+		if (memberMids !== undefined) chat.memberMids = [...memberMids];
+		if (inviteeMids !== undefined) chat.inviteeMids = [...inviteeMids];
+		const op = this.#pushOperation({ type, param1: chat.chatMid });
+		return { chatMid: chat.chatMid, revision: op.revision };
+	}
+
+	/**
+	 * Mutate a 1:1 contact's detail (display name / pin / mute) and
+	 * push UPDATE_CONTACT (49). Name and pin are read back through
+	 * getContacts (displayNameOverridden / favoriteTime), mute
+	 * through getNotificationSettings. param2 is the attribute mask
+	 * as a decimal string; its bit meanings are unverified, so the
+	 * caller may pass `attributeMask` (default "0").
+	 * @param {{ mid?: string, displayName?: string,
+	 *   displayNameOverridden?: string, favoriteTime?: number,
+	 *   mute?: boolean, attributeMask?: string }} [input]
+	 * @returns {{ mid: string, revision: number }}
+	 */
+	injectContactDetail({
+		mid,
+		displayName,
+		displayNameOverridden,
+		favoriteTime,
+		mute,
+		attributeMask = "0",
+	} = {}) {
+		const friend = mid
+			? this.state.friends.find((f) => f.mid === mid)
+			: this.state.friends[0];
+		if (!friend) throw new Error(`unknown contact mid: ${mid}`);
+		if (displayName !== undefined) friend.displayName = displayName;
+		if (displayNameOverridden !== undefined) {
+			friend.displayNameOverridden = displayNameOverridden || undefined;
+		}
+		if (favoriteTime !== undefined) friend.favoriteTime = favoriteTime;
+		if (mute !== undefined) {
+			this.state.notificationSettings.set(friend.mid, mute);
+		}
+		const op = this.#pushOperation({
+			type: 49, // UPDATE_CONTACT
+			param1: friend.mid,
+			param2: String(attributeMask),
+		});
+		return { mid: friend.mid, revision: op.revision };
+	}
+
+	/**
+	 * Mutate a SquareChat's detail and push the matching Square
+	 * events: rename -> 30 + 12, icon -> 31 + 12, memberCount ->
+	 * 13, mute -> 14. Pass `events` (array of type numbers) to push
+	 * only a subset -- e.g. [31] alone checks the icon refetch path
+	 * (the payload carries no hash; getSquareChat returns the new
+	 * one), [13] / [14] alone check payload-only updates.
+	 * @param {{ squareChatMid?: string, name?: string,
+	 *   chatImageObsHash?: string, memberCount?: number,
+	 *   muted?: boolean, events?: number[] }} [input]
+	 * @returns {{ squareChatMid: string, squareEventSeq: number,
+	 *   pushedTypes: number[] }}
+	 */
+	injectSquareChatDetail({
+		squareChatMid,
+		name,
+		chatImageObsHash,
+		memberCount,
+		muted,
+		events,
+	} = {}) {
+		const chat = squareChatMid
+			? this.#squareChatOf(squareChatMid)
+			: this.state.squareChats[0];
+		if (!chat) throw new Error(`unknown squareChatMid: ${squareChatMid}`);
+		const wanted = [];
+		if (name !== undefined) {
+			chat.name = name;
+			wanted.push(30, 12);
+		}
+		if (chatImageObsHash !== undefined) {
+			chat.chatImageObsHash = chatImageObsHash;
+			wanted.push(31, 12);
+		}
+		if (memberCount !== undefined) {
+			chat.memberCountOverride = memberCount;
+			wanted.push(13);
+		}
+		if (muted !== undefined) {
+			chat.notificationForMessage = !muted;
+			wanted.push(14);
+		}
+		const types = [...new Set(events ?? wanted)];
+		for (const type of types) {
+			this.#pushSquareEvent({
+				type,
+				squareChatMid: chat.squareChatMid,
+				squareMid: chat.squareMid,
+				memberCount: chat.memberCountOverride,
+				notificationForMessage: chat.notificationForMessage,
+				updatedChatName: chat.name,
+			});
+		}
+		return {
+			squareChatMid: chat.squareChatMid,
+			squareEventSeq: this.state.squareEventSeq,
+			pushedTypes: types,
+		};
+	}
+
 	/** @param {string} fromMid @param {string} text @returns {Buffer[] | null} */
 	#encryptForSelf(fromMid, text) {
 		const friendKey = this.state.friendE2EEKeys.get(fromMid);
@@ -841,6 +1034,8 @@ export class LegyMock {
 			[8, 11, 1], // ContactStatus.FRIEND
 			[11, 22, f.displayName],
 			[11, 26, f.statusMessage],
+			[11, 27, f.displayNameOverridden],
+			[10, 28, f.favoriteTime],
 			[2, 31, true],
 			[2, 32, true],
 			[11, 37, `/mock/profile/${f.userid}.jpg`],
@@ -899,7 +1094,7 @@ export class LegyMock {
 							[
 								[11, 1, SELF_MID],
 								[13, 4, [11, 10, Object.fromEntries(c.memberMids.map((m) => [m, 1766000000000]))]],
-								[13, 5, [11, 10, {}]],
+								[13, 5, [11, 10, Object.fromEntries((c.inviteeMids ?? []).map((m) => [m, 1766000000000]))]],
 							],
 						],
 					]
@@ -908,9 +1103,10 @@ export class LegyMock {
 			[8, 1, c.type],
 			[11, 2, c.chatMid],
 			[10, 3, c.createdTime],
-			[2, 4, false],
+			[2, 4, c.notificationDisabled ?? false],
+			[10, 5, c.favoriteTimestamp ?? 0],
 			[11, 6, c.chatName],
-			[11, 7, `/mock/chat/${c.chatMid.slice(0, 8)}.jpg`],
+			[11, 7, c.picturePath ?? `/mock/chat/${c.chatMid.slice(0, 8)}.jpg`],
 			[12, 8, extra],
 		];
 	}
@@ -1020,9 +1216,14 @@ export class LegyMock {
 			[11, 2, chat.squareChatMid],
 			[10, 3, 1],
 			[8, 4, 1], // SquareChatMembershipState.JOINED
-			[2, 5, true],
+			[2, 5, chat.notificationForMessage ?? true],
 			[2, 6, true],
 		];
+	}
+
+	/** @param {MockSquareChat} chat @returns {number} */
+	#squareChatMemberCount(chat) {
+		return chat.memberCountOverride ?? chat.memberMids.length;
 	}
 
 	/** @param {string} squareMid @returns {NestedArray} */
@@ -1080,7 +1281,7 @@ export class LegyMock {
 				12,
 				5,
 				[
-					[8, 1, chat.memberMids.length],
+					[8, 1, this.#squareChatMemberCount(chat)],
 					[8, 2, this.#squareUnreadCount(chat.squareChatMid)],
 					[11, 3, chat.markedAsReadMessageId],
 				],
@@ -1210,6 +1411,120 @@ export class LegyMock {
 							],
 						]
 					: [];
+				break;
+			}
+			case 8: { // NOTIFIED_UPDATE_SQUARE -> payload fid 9
+				const sq = this.#squareOf(ev.squareMid);
+				payload = sq
+					? [[12, 9, [[11, 1, sq.mid], [12, 2, this.#squareFields(sq)]]]]
+					: [];
+				break;
+			}
+			case 9: { // NOTIFIED_UPDATE_SQUARE_STATUS -> payload fid 14
+				const sq = this.#squareOf(ev.squareMid);
+				payload = sq
+					? [[12, 14, [[11, 1, sq.mid], [12, 2, this.#squareStatusFields(sq)]]]]
+					: [];
+				break;
+			}
+			case 12: { // NOTIFIED_UPDATE_SQUARE_CHAT -> payload fid 11
+				const chat = this.#squareChatOf(ev.squareChatMid);
+				payload = chat
+					? [
+							[
+								12,
+								11,
+								[
+									[11, 1, chat.squareMid],
+									[11, 2, chat.squareChatMid],
+									[12, 3, this.#squareChatFields(chat)],
+								],
+							],
+						]
+					: [];
+				break;
+			}
+			case 13: { // NOTIFIED_UPDATE_SQUARE_CHAT_STATUS -> payload fid 15
+				const chat = this.#squareChatOf(ev.squareChatMid);
+				payload = [
+					[
+						12,
+						15,
+						[
+							[11, 1, ev.squareChatMid],
+							[
+								12,
+								2,
+								[
+									[8, 1, ev.memberCount ?? (chat ? this.#squareChatMemberCount(chat) : 0)],
+									[8, 2, chat ? this.#squareUnreadCount(chat.squareChatMid) : 0],
+									[11, 3, chat?.markedAsReadMessageId],
+								],
+							],
+						],
+					],
+				];
+				break;
+			}
+			case 14: { // NOTIFIED_UPDATE_SQUARE_CHAT_MEMBER -> payload fid 12
+				const chat = this.#squareChatOf(ev.squareChatMid);
+				const memberFields = chat
+					? this.#squareChatMemberFields(chat).map((f) =>
+							f[1] === 5 && ev.notificationForMessage !== undefined
+								? [2, 5, ev.notificationForMessage]
+								: f,
+						)
+					: [];
+				payload = [
+					[
+						12,
+						12,
+						[
+							[11, 1, ev.squareChatMid],
+							[12, 3, memberFields],
+						],
+					],
+				];
+				break;
+			}
+			case 20: { // NOTIFIED_DELETE_SQUARE_CHAT -> payload fid 21
+				const chat = this.#squareChatOf(ev.squareChatMid);
+				payload = chat
+					? [[12, 21, [[12, 1, this.#squareChatFields(chat)]]]]
+					: [[12, 21, [[12, 1, [[11, 1, ev.squareChatMid]]]]]];
+				break;
+			}
+			case 30: { // NOTIFIED_UPDATE_SQUARE_CHAT_PROFILE_NAME -> payload fid 31
+				const chat = this.#squareChatOf(ev.squareChatMid);
+				const editor = chat ? this.#selfSquareMember(chat.squareMid) : undefined;
+				payload = [
+					[
+						12,
+						31,
+						[
+							[11, 1, ev.squareChatMid],
+							[12, 2, editor ? this.#squareMemberFields(editor) : undefined],
+							[11, 3, ev.updatedChatName ?? chat?.name],
+						],
+					],
+				];
+				break;
+			}
+			case 31: { // NOTIFIED_UPDATE_SQUARE_CHAT_PROFILE_IMAGE -> payload fid 32
+				// No new hash in the payload (editor only), like the
+				// real event: clients refetch or wait for type 12.
+				const chat = this.#squareChatOf(ev.squareChatMid);
+				const editor = chat ? this.#selfSquareMember(chat.squareMid) : undefined;
+				payload = [
+					[
+						12,
+						32,
+						[
+							[11, 1, ev.squareChatMid],
+							[12, 2, editor ? this.#squareMemberFields(editor) : undefined],
+						],
+					],
+				];
 				break;
 			}
 			case 33: { // NOTIFIED_ADD_BOT -> payload fid 34
@@ -1724,6 +2039,18 @@ export class LegyMock {
 					.filter(Boolean)
 					.map((c) => this.#chatFields(c));
 				return { fields: [[12, 0, [[15, 1, [12, chats]]]]] };
+			}
+			case "getNotificationSettings": {
+				// Request { 1: chatMids (set), 2: syncReason };
+				// response { 1: map<chatMid, { 1: { 1: mute } }> }.
+				const chatMids = arg1[1] ?? [];
+				const entries = {};
+				for (const mid of chatMids) {
+					entries[mid] = [
+						[12, 1, [[2, 1, S.notificationSettings.get(mid) ?? false]]],
+					];
+				}
+				return { fields: [[12, 0, [[13, 1, [11, 12, entries]]]]] };
 			}
 			case "getMessageBoxes": {
 				const req = args?.[2] ?? {};
@@ -3975,6 +4302,14 @@ export class LegyMock {
 				})),
 				revision: S.revision,
 				operations: S.operations.length,
+				operationLog: S.operations.map((op) => ({
+					revision: op.revision,
+					type: op.type,
+					param1: op.param1,
+					param2: op.param2,
+					param3: op.param3,
+				})),
+				notificationSettings: Object.fromEntries(S.notificationSettings),
 				liffShares: S.liffShares,
 				// Summary only: token values are never exposed.
 				encryptedAccessTokens: {
@@ -4021,6 +4356,30 @@ export class LegyMock {
 				const input = JSON.parse(body.toString() || "{}");
 				const read = this.injectSquareRead(input);
 				return sendJson(200, { ok: true, ...read, squareEventSeq: S.squareEventSeq });
+			} catch (err) {
+				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
+			}
+		}
+		// Chat-detail event injection (see inject* methods): mutate
+		// detail state + push the Talk operation / SquareEvent.
+		if (
+			req.method === "POST" &&
+			(path === "/__mock__/inject-operation" ||
+				path === "/__mock__/inject-chat-detail" ||
+				path === "/__mock__/inject-contact-detail" ||
+				path === "/__mock__/inject-square-chat-detail")
+		) {
+			try {
+				const input = JSON.parse(body.toString() || "{}");
+				const result =
+					path === "/__mock__/inject-operation"
+						? { revision: this.injectOperation(input).revision }
+						: path === "/__mock__/inject-chat-detail"
+							? this.injectChatDetail(input)
+							: path === "/__mock__/inject-contact-detail"
+								? this.injectContactDetail(input)
+								: this.injectSquareChatDetail(input);
+				return sendJson(200, { ok: true, ...result });
 			} catch (err) {
 				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
 			}

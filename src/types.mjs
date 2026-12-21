@@ -85,6 +85,8 @@
  * @property {string} displayName
  * @property {string} statusMessage
  * @property {string} userid
+ * @property {string} [displayNameOverridden] own rename of the contact
+ * @property {number} [favoriteTime] pin timestamp (0/absent = not pinned)
  */
 
 /**
@@ -94,7 +96,11 @@
  * @property {number} type 0 GROUP, 2 PEER (ChatType numeric)
  * @property {string} chatName
  * @property {string[]} memberMids
+ * @property {string[]} [inviteeMids] invited, not yet joined
  * @property {number} createdTime
+ * @property {boolean} [notificationDisabled] group/room mute
+ * @property {number} [favoriteTimestamp] pin timestamp (0/absent = not pinned)
+ * @property {string} [picturePath] chat icon path
  */
 
 /**
@@ -122,6 +128,8 @@
  *   type?: number, state?: number,
  *   memberMids: string[], createdTime: number,
  *   markedAsReadMessageId?: string,
+ *   memberCountOverride?: number,
+ *   notificationForMessage?: boolean,
  * }} MockSquareChat
  */
 
@@ -164,6 +172,10 @@
  * @property {string} [botDisplayName] for NOTIFIED_ADD_BOT
  * @property {number} [reqSeq]
  * @property {string} [syncToken] per-event override (BACKWARD history)
+ * @property {number} [memberCount] for NOTIFIED_UPDATE_SQUARE_CHAT_STATUS (13)
+ * @property {boolean} [notificationForMessage] for NOTIFIED_UPDATE_SQUARE_CHAT_MEMBER (14)
+ * @property {string} [updatedChatName] for NOTIFIED_UPDATE_SQUARE_CHAT_PROFILE_NAME (30)
+ * @property {string} [editorMid] squareMemberMid of the editor (30/31)
  */
 
 /**
