@@ -153,11 +153,26 @@
  */
 
 /**
+ * Note media item (internal; same field names as the group note
+ * wire shape). Values are dummies in the seed.
+ * @typedef {object} MockNoteMedia
+ * @property {number} width
+ * @property {number} height
+ * @property {string} type
+ * @property {number} size
+ * @property {string} objectId
+ * @property {string} [postId] filled from the note when omitted
+ * @property {string} serviceName
+ * @property {string} obsNamespace
+ */
+
+/**
  * Note (internal). likedBy/comments are mock state; the REST layer
- * derives likeCount / likedByMe / commentCount for NoteDto.
+ * derives likeCount / liked / commentCount from them. text may be
+ * "" for a media-only note.
  * @typedef {object} MockNote
  * @property {string} postId
- * @property {string} chatMid group mid or squareChatMid
+ * @property {string} chatMid homeId: group mid or Square mid
  * @property {string} text note text only; notes have no title
  * @property {string} authorMid user mid (group) or squareMemberMid (square)
  * @property {string} authorName
@@ -165,7 +180,9 @@
  * @property {number} updatedAt
  * @property {string[]} likedBy user mids
  * @property {MockNoteComment[]} comments
- * @property {string} [contentsStyle] vyline contents.contentsStyle, echoed when sent
+ * @property {MockNoteMedia[]} [media] group note contents.media
+ * @property {string} [mediaDisplayType] contents.contentsStyle
+ *   .mediaStyle.displayType, echoed when sent on create/update
  */
 
 /**
@@ -179,12 +196,13 @@
  */
 
 /**
- * Square note REST wire shape (flat DTO contract with linejs-app,
- * not linejs-types, not verified against the real server).
+ * Flat note DTO for the admin state only (not a wire shape; the
+ * Square flat DTO REST form is abolished). chatMid holds the homeId
+ * (group mid or Square mid); title is always "".
  * @typedef {object} NoteDto
  * @property {string} postId
  * @property {string} chatMid
- * @property {string} title always "" (title abolished; Square wire compat)
+ * @property {string} title always "" (notes have no title)
  * @property {string} body the note text
  * @property {string} authorMid
  * @property {string} authorName
@@ -193,6 +211,7 @@
  * @property {number} likeCount
  * @property {boolean} likedByMe
  * @property {number} commentCount
+ * @property {NoteCommentDto[]} comments embedded for admin QA
  */
 
 /**
@@ -200,29 +219,88 @@
  */
 
 /**
- * Group note REST wire shape (vyline form measured on the real
- * server; author/count field names are plausible, unverified).
- * contents.text is title + "\n\n" + body (either side may be empty).
- * @typedef {object} GroupNotePostDto
- * @property {{ postId: string, homeId: string, createdTime: number,
- *   updatedTime: number, authorMid: string, authorName: string,
- *   likeCount: number, likedByMe: boolean, commentCount: number,
- *   readPermission: { homeID: string, type: string, gids: string[] },
- *   editableContents: string[] }} postInfo
- * @property {{ text: string, textMeta: any[], sticonMetas: any[],
- *   contentsStyle: string, stickers: any[], locations: any[],
- *   media: any[] }} contents
+ * Note author wire shape (measured real JSON, anonymized; group +
+ * Square).
+ * @typedef {object} NoteUserInfoWireDto
+ * @property {string} mid
+ * @property {string} nickname
+ * @property {string} pictureUrl always "" in the mock
+ * @property {boolean} userValid always true in the mock
+ * @property {string} writerMid
  */
 
 /**
- * Group note comment wire shape (vyline form, field names unverified).
- * @typedef {object} GroupNoteCommentDto
- * @property {string} commentId
- * @property {string} contentId postId of the commented post
+ * Note media wire shape (measured real JSON, anonymized).
+ * @typedef {object} NoteMediaWireDto
+ * @property {number} width
+ * @property {number} height
+ * @property {string} type
+ * @property {number} size
+ * @property {string} objectId
+ * @property {string} postId
+ * @property {string} serviceName
+ * @property {string} obsNamespace
+ */
+
+/**
+ * Group note REST wire shape (measured real JSON, anonymized;
+ * values are dummies). contents.text is omitted for a media-only
+ * note. comments / statisticInfo are embedded only by post/get
+ * (result.feed.post), not by list/create/update/like.
+ * @typedef {object} NotePostWireDto
+ * @property {NoteUserInfoWireDto} userInfo
+ * @property {{ homeId: string, postId: string, likeCount: number,
+ *   commentCount: number, liked: boolean,
+ *   readPermission: { homeID: string, type: string, gids: string[] },
+ *   editableContents: string[], createdTime: number,
+ *   updatedTime: number }} postInfo
+ * @property {{ text?: string,
+ *   contentsStyle: { mediaStyle: { displayType: string } },
+ *   media: NoteMediaWireDto[] }} contents
+ * @property {NoteCommentWireDto[]} [comments]
+ * @property {{ contentType: number }} [statisticInfo]
+ */
+
+/**
+ * Note comment wire shape (measured real JSON, anonymized; group +
+ * Square).
+ * Comment likes are not modelled: liked is false, likeCount 0.
+ * @typedef {object} NoteCommentWireDto
  * @property {string} commentText
+ * @property {any[]} contentsList always [] in the mock
+ * @property {NoteUserInfoWireDto} userInfo
+ * @property {string} postId
+ * @property {boolean} liked
+ * @property {number} likeCount
  * @property {number} createdTime
- * @property {string} authorMid
- * @property {string} authorName
+ * @property {string} commentId
+ */
+
+/**
+ * Album media item (internal). photoId is the delete key; oid is the
+ * OBS object id (svc "album", sid "a" image / "v" video).
+ * @typedef {object} MockAlbumPhoto
+ * @property {string} photoId
+ * @property {string} oid
+ * @property {string} sid
+ * @property {string} resourceType "IMAGE" | "VIDEO"
+ * @property {number} width
+ * @property {number} height
+ * @property {number} [shotTime]
+ * @property {string} createUserMid
+ * @property {number} createTime epoch ms
+ */
+
+/**
+ * Album (internal). Wire shape is the vyline-observed Moa REST form,
+ * NOT verified against the real server.
+ * @typedef {object} MockAlbum
+ * @property {string} albumId numeric string, as on the wire
+ * @property {string} chatId group mid (c...) or peer mid (u...)
+ * @property {string} title
+ * @property {number} createTime epoch ms
+ * @property {number} updateTime epoch ms
+ * @property {MockAlbumPhoto[]} photos
  */
 
 /**
@@ -236,6 +314,7 @@
  * @property {MockSquareMember[]} squareMembers
  * @property {MockMessage[]} squareMessages
  * @property {MockNote[]} notes
+ * @property {MockAlbum[]} albums
  */
 
 export {};

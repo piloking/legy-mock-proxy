@@ -229,30 +229,56 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   **author/count 系フィールド名（postInfo の authorMid 等とコメント形）は
   実サーバー未検証の plausible 形**（実測済みなのは空一覧の
   homeInfo のみ形状と認証・endpoint 形式）。
-  Square noteは `/sn/api/v57/...` 配下の現行フラットDTO形式を維持
-  （**裏付けなし・実サーバー未検証**。認証だけ
-  `mock-channel-access-token-1657618623` に更新。app が共通抽出で
-  access token を送るため）。endpointは
-  `post/list.json?chatMid=` / `post/get.json?postId=`（GET）、
-  `post/create.json` `{chatMid,title,body}` /
-  `post/update.json` `{postId,title,body}` /
-  `post/delete.json` `{postId}` /
-  `comment/getList.json?postId=`（GET）/
-  `comment/create.json` `{postId,text}` /
-  `like/create.json`・`like/cancel.json` `{postId}`（POST。
-  `post/comment/...`・`post/like/...` alias も可）。
-  Note形は `{postId, chatMid, title:"", body, authorMid, authorName,`（ノートにタイトル概念は無く、本文はbody。titleはSquare wire互換で常に空）
-  createdAt, updatedAt, likeCount, likedByMe, commentCount}`、Comment形は
-  `{commentId, postId, authorMid, authorName, text, createdAt}`。
+  Square noteは `/sn/api/v57/...` 配下の **APK形式**（2026-12-21
+  APK調査。**実サーバー未検証**。グループと同一Note APIで、homeIdの
+  先頭文字で宛先が切り替わる。認証は
+  `mock-channel-access-token-1657618623`）。homeIdは Square本体mid
+  （`s...`）で、SquareChat mid（`m...`）ではない。endpointは
+  `post/list.json?homeId=&sourceType=SQUARE_POST_LIST&likeLimit=0&commentLimit=0&postLimit=`
+  （GET、応答 `result:{feeds:[{post:{userInfo,postInfo,contents}}]}`
+  新しい順。空は `feeds:[]` と仮定）/
+  `post/get.json?homeId=&postId=&likeLimit=-1&commentLimit=-1`
+  （GET、`result:{feed:{post:{...,comments,statisticInfo}}}`）/
+  `post/create.json?homeId=&sourceType=SQUARE_POST_LIST&ruid=`
+  `{postInfo:{readPermission:{homeID,type:"ALL",gids:[]}},contents:{text,...},sourceType,relatedContents:{}}` /
+  `post/update.json?homeId=&sourceType=SQUARE_POST_LIST`
+  `{postInfo:{postId,editableContents:["ALL"],readPermission:{homeID}},contents:{text,...}}` /
+  `post/delete.json?homeId=&postId=`（APKはGET。mockはグループと同じ
+  legy gateway形式 POST + `x-lhm: GET`、bodyなし、`result:{deleted:true}`）/
+  `comment/getList.json?homeId=&contentId=`（GET、actorId/scrollId/limitは
+  受理して無視。`result:{comments:[{commentId,commentText,contentsList,userInfo,postId,liked,likeCount,createdTime}]}` 古い順）/
+  `comment/create.json?homeId=&sourceType=POST_END&ruid=`
+  `{commentText,contentId,contentsList:[]}`（`result:{comment:{...}}`）/
+  `like/create.json?homeId=&sourceType=POST_END&ruid=`
+  `{contentId,likeType:"1003"}` /
+  `like/cancel.json?homeId=&sourceType=POST_END&contentId=`（APKはGET。
+  mockは POST + `x-lhm: POST`、bodyなし。いいね・取消とも冪等で
+  `result:{post:{...}}`）。post内はグループと同じ実形
+  （userInfo/postInfo/contents、authorは squareMemberMid）。
+  sourceTypeは一覧の `SQUARE_POST_LIST` のみAPK確定で、作成/編集の
+  `SQUARE_POST_LIST` とコメント/いいねの `POST_END` は推測
+  （linejsと対で固定し、mockは不一致を400で弾く）。旧フラット形式
+  （`chatMid` クエリ / `{chatMid,title,body}` ボディ）は廃止。
   両側とも認証は `X-Line-ChannelToken: mock-channel-access-token-...`
   必須（field1 token や旧チャンネルは401 JSON）。応答 envelope は
-  `{code:0, message:"success"|"ok", result:{...}}`（グループ=
-  "success"、Square="ok"）。未知の homeId/chatMid/post は
+  `{code:0, message:"success", result:{...}}`。未知の homeId/post は
   `{code:<status>, message, result:null}` のエラー envelope
-  （401/400/404、HTTP status = code）。
+  （401/400/404、HTTP status = code）。noteリクエストは request log
+  （`/__mock__/requests`）に `{noteApi, square, method, lhm, homeId,
+  sourceType, hasRuid, bodyKeys}` で残る（tokenは含まない）。
   `GET /sn` と `GET /ext/note/nt` 自体は従来通りエラーページ。
-  seedはグループchatと SquareChat（メイン雑談）に各2件、コメント・
-  いいね付き。Square noteの authorMid は squareMemberMid。
+  seedはグループchatに3件（うち1件メディアのみ）、Square本体
+  （モック開発スクエア）に2件、コメント・いいね付き。
+- album mock: `/ext/album/...` REST JSON（チャンネル `1375220249` の
+  channelAccessToken + `X-Line-Chat-Id`、HTTP POST + `x-lhm`、
+  `{code,message,result}` envelope。**vyline観測形式で実サーバー未検証**）。
+  全アルバム一覧 `/moa/v2/albums`、チャット別一覧・preview・作成
+  （`modifyDuplicateTitle` 対応）・名前変更・削除・共有（記録のみ、
+  トークへ投稿しない）・メディア一覧/追加/削除。seedはグループに
+  アルバム2件（メディア3件付き+空）。メディア実体はOBS
+  `svc=album`/`sid=a|v`: ULはクライアント生成oidを保持
+  （`POST /r/album/{a,v}/<oid>`）、DLは `POST /oa/r/album/...` と
+  `GET /r/album/a/<oid>/m1200` 両対応。いいねAPIは未発見のため無し。
 - shop RPC `/TSHOP4`: `getOwnedProductSummaries` / `getProductByVersion`
   （所有スタンプ2パッケージ+LINE絵文字1パッケージのseed。
   結果構造体がlinejs-typesのthrift defに無いため数値fid形状。

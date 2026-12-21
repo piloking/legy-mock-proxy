@@ -310,8 +310,11 @@ function seedSquares() {
 	return { squares, squareChats, squareMembers, squareMessages };
 }
 
-// Note seed (group note + square note). Internal shape carries likedBy /
-// comments; the REST layer derives likeCount / likedByMe / commentCount.
+// Note seed (group note + square note). Square notes key on the Square
+// mid (homeId = SQUARE_MID), not a square chat. Internal shape carries likedBy /
+// comments; the REST layer derives likeCount / liked / commentCount.
+// Group note 5 is media-only (text ""), so list/detail reproduce a
+// note with no body text; its media values are dummies.
 /** @returns {import("./types.mjs").MockNote[]} */
 function seedNotes() {
 	const [hana, ken] = FRIENDS;
@@ -355,13 +358,76 @@ function seedNotes() {
 			likedBy: [hana.mid],
 			comments: [comment(2, "mock-note-2", ken.mid, ken.displayName, "了解です")],
 		}),
-		note(3, SQUARE_CHAT_MID, "スクエアノートのサンプル\n\nSquare noteの表示確認用本文です。", mid("p", 301), hana.displayName, {
+		note(3, SQUARE_MID, "スクエアノートのサンプル\n\nSquare noteの表示確認用本文です。", mid("p", 301), hana.displayName, {
 			likedBy: [SELF_MID],
 			comments: [comment(3, "mock-note-3", mid("p", 302), ken.displayName, "スクエア側コメント")],
 		}),
-		note(4, SQUARE_CHAT_MID, "お知らせ（モック）\n\nメイン雑談のノート2件目。", mid("p", 300), "モック 自分", {
+		note(4, SQUARE_MID, "お知らせ（モック）\n\nスクエアのノート2件目。", mid("p", 300), "モック 自分", {
 			comments: [comment(4, "mock-note-4", mid("p", 301), hana.displayName, "確認しました")],
 		}),
+		note(5, GROUP_MID, "", ken.mid, ken.displayName, {
+			likedBy: [SELF_MID],
+			comments: [comment(5, "mock-note-5", hana.mid, hana.displayName, "画像ノートへのコメント")],
+			media: [
+				{
+					width: 640,
+					height: 480,
+					type: "IMAGE",
+					size: 12345,
+					objectId: "mock-note-media-1",
+					postId: "mock-note-5",
+					serviceName: "mock",
+					obsNamespace: "mock",
+				},
+			],
+		}),
+	];
+}
+
+// Album seed: one group's albums (one with media, one empty, so list /
+// preview / empty-state QA all have data). Media oids are seeded as OBS
+// objects by the server reset. albumId/photoId are numeric strings, as
+// on the (vyline-observed) wire.
+/** @returns {import("./types.mjs").MockAlbum[]} */
+function seedAlbums() {
+	const [hana, ken] = FRIENDS;
+	/**
+	 * @param {number} n @param {string} oid @param {string} authorMid
+	 * @param {Partial<import("./types.mjs").MockAlbumPhoto>} [extra]
+	 * @returns {import("./types.mjs").MockAlbumPhoto}
+	 */
+	const photo = (n, oid, authorMid, extra = {}) => ({
+		photoId: String(9000 + n),
+		oid,
+		sid: "a",
+		resourceType: "IMAGE",
+		width: 800,
+		height: 600,
+		createUserMid: authorMid,
+		createTime: T0 + n * 3600000,
+		...extra,
+	});
+	return [
+		{
+			albumId: "1001",
+			chatId: GROUP_MID,
+			title: "モック旅行アルバム",
+			createTime: T0 + 3600000,
+			updateTime: T0 + 3 * 3600000,
+			photos: [
+				photo(1, "mock-album-photo-1", hana.mid),
+				photo(2, "mock-album-photo-2", SELF_MID, { width: 1024, height: 768 }),
+				photo(3, "mock-album-photo-3", ken.mid, { width: 640, height: 480 }),
+			],
+		},
+		{
+			albumId: "1002",
+			chatId: GROUP_MID,
+			title: "空のアルバム",
+			createTime: T0 + 2 * 3600000,
+			updateTime: T0 + 2 * 3600000,
+			photos: [],
+		},
 	];
 }
 
@@ -389,6 +455,7 @@ export function seedState() {
 	return {
 		...seedSquares(),
 		notes: seedNotes(),
+		albums: seedAlbums(),
 		profile: {
 			mid: SELF_MID,
 			userid: "mock_self",

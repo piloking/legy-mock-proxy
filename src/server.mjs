@@ -9,11 +9,20 @@
 //   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend)
 //   and channel-token issue on /CH4 are included.
 // - Note REST JSON mock: group note under /ext/note/nt/api/v57/... in
-//   the vyline form measured on the real server (HOME channel
-//   1341209850 channelAccessToken + homeId query; author/count field
-//   names still unverified), square note under /sn/api/v57/... in the
-//   flat DTO contract defined with linejs-app (NOT verified). GET /sn
+//   the measured real JSON shape (HOME channel 1341209850
+//   channelAccessToken + homeId query; post/get answers
+//   result.feed.post with comments/statisticInfo embedded), square
+//   note under /sn/api/v57/... in the APK form (channel 1657618623
+//   channelAccessToken + homeId=<Square mid> + sourceType, list as
+//   result.feeds, same post shape as group; NOT live-verified).
+//   GET /sn
 //   and GET /ext/note/nt keep the measured error pages.
+// - Album REST JSON mock under /ext/album/... (channel 1375220249
+//   channelAccessToken + X-Line-Chat-Id, POST + x-lhm, {code,message,
+//   result} envelope; vyline-observed form, NOT verified against the
+//   real server). Album media bytes ride the OBS routes below
+//   (svc=album, sid=a/v; upload keeps the client-generated oid,
+//   download also answers POST /oa/r/album/...).
 // - /enc speaks the LEGY encrypted transport with a mock RSA keypair.
 // - /obs/* and /r/* mock OBS upload/download, gated like the official
 //   clients: x-line-channeltoken (channel-token route) or an issued,
@@ -66,8 +75,12 @@ import {
 /** @typedef {import("./types.mjs").MockNoteComment} MockNoteComment */
 /** @typedef {import("./types.mjs").NoteDto} NoteDto */
 /** @typedef {import("./types.mjs").NoteCommentDto} NoteCommentDto */
-/** @typedef {import("./types.mjs").GroupNotePostDto} GroupNotePostDto */
-/** @typedef {import("./types.mjs").GroupNoteCommentDto} GroupNoteCommentDto */
+/** @typedef {import("./types.mjs").NotePostWireDto} NotePostWireDto */
+/** @typedef {import("./types.mjs").NoteCommentWireDto} NoteCommentWireDto */
+/** @typedef {import("./types.mjs").NoteUserInfoWireDto} NoteUserInfoWireDto */
+/** @typedef {import("./types.mjs").MockNoteMedia} MockNoteMedia */
+/** @typedef {import("./types.mjs").MockAlbum} MockAlbum */
+/** @typedef {import("./types.mjs").MockAlbumPhoto} MockAlbumPhoto */
 
 /**
  * @typedef {object} MockOptions
@@ -110,6 +123,8 @@ import {
  *   squareEventSeq: number,
  *   noteSeq: number,
  *   noteCommentSeq: number,
+ *   albumSeq: number,
+ *   albumPhotoSeq: number,
  *   channelTokens: Set<string>,
  *   liffShares: any[],
  *   encryptedAccessTokens: Map<string, EncryptedAccessTokenEntry>,
@@ -222,6 +237,9 @@ const SHOP_PACKAGES = [
 // square note keeps its channel (unverified).
 export const NOTE_CHANNEL_ID = "1341209850";
 export const SQUARE_NOTE_CHANNEL_ID = "1657618623";
+// Album (Moa) channel: /ext/album/... authenticates with this
+// channel's channelAccessToken (vyline-observed, unverified live).
+export const ALBUM_CHANNEL_ID = "1375220249";
 
 // Encrypted access token (acquireEncryptedAccessToken, /S4): the real
 // response is "<ttlSeconds>\x1e<token>"; OBS accepts the token in
@@ -378,6 +396,8 @@ export class LegyMock {
 			squareEventSeq: 0,
 			noteSeq: 100,
 			noteCommentSeq: 100,
+			albumSeq: 2000,
+			albumPhotoSeq: 10000,
 			channelTokens: new Set(),
 			liffShares: [], // LIFF sendMessages/share mock records
 			encryptedAccessTokens: new Map(), // token -> entry (never logged)
@@ -418,6 +438,18 @@ export class LegyMock {
 			params: { type: "image", name: "mock-square-image.png" },
 			path: "/r/g2/m/seed",
 		});
+		// Seed OBS objects referenced by seed album media. Not in
+		// SEED_OBS_OIDS: album download must prove the channel token.
+		for (const album of seed.albums) {
+			for (const photo of album.photos) {
+				this.state.obsObjects.set(photo.oid, {
+					data: PNG_1PX,
+					contentType: "image/png",
+					params: { type: "image", name: `${photo.oid}.png` },
+					path: `/r/album/${photo.sid}/${photo.oid}`,
+				});
+			}
+		}
 		this.state.obsObjects.set("mock-file-1", {
 			data: Buffer.from("legy-mock-proxy file content\n"),
 			contentType: "text/plain",
@@ -970,10 +1002,8 @@ export class LegyMock {
 
 	/** @param {string} squareMid @returns {NestedArray} */
 	#noteStatusFields(squareMid) {
-		const chatMids = new Set(
-			this.state.squareChats.filter((c) => c.squareMid === squareMid).map((c) => c.squareChatMid),
-		);
-		const notes = this.state.notes.filter((n) => chatMids.has(n.chatMid));
+		// Notes belong to the Square itself (homeId = Square mid).
+		const notes = this.state.notes.filter((n) => n.chatMid === squareMid);
 		return [
 			[8, 1, notes.length],
 			[10, 2, notes.length ? Math.max(...notes.map((n) => n.createdAt)) : undefined],
@@ -2484,6 +2514,11 @@ export class LegyMock {
 			return this.#noteApi(req, url, path, body, sendJson);
 		}
 
+		// Album REST JSON mock (all operations are HTTP POST + x-lhm).
+		if (path.startsWith("/ext/album/")) {
+			return this.#albumApi(req, url, path, body, sendJson);
+		}
+
 		// Measured error pages.
 		if (req.method === "GET") {
 			if (path === "/sn" || path === "/eg" || path === "/ext/note/nt") {
@@ -2509,7 +2544,7 @@ export class LegyMock {
 			if (path.startsWith("/stickers/") || path.startsWith("/stickershop/") || path.startsWith("/mock/")) {
 				return send(200, PNG_1PX, { "content-type": "image/png" });
 			}
-			if (path.startsWith("/obs/") || path.startsWith("/r/")) {
+			if (path.startsWith("/obs/") || path.startsWith("/r/") || path.startsWith("/oa/")) {
 				return this.#obsDownload(req, path, send, sendJson);
 			}
 			if (["/S4", "/S3", "/SQ1", "/AS4", "/SYNC4", "/P4"].includes(path)) {
@@ -2518,7 +2553,10 @@ export class LegyMock {
 			return send(404, "");
 		}
 
-		if (req.method === "HEAD" && (path.startsWith("/obs/") || path.startsWith("/r/"))) {
+		if (
+			req.method === "HEAD" &&
+			(path.startsWith("/obs/") || path.startsWith("/r/") || path.startsWith("/oa/"))
+		) {
 			return this.#obsDownload(req, path, send, sendJson, true);
 		}
 
@@ -2526,6 +2564,11 @@ export class LegyMock {
 			if (path.startsWith("/mock-api/")) return this.#liffApi(req, path, body, sendJson);
 			if (path === "/enc") return this.#enc(req, body, send);
 			if (path === "/CA5" || path === "/ECA5") return this.#compactMessage(req, path, body, send);
+			if (path.startsWith("/oa/")) {
+				// Album media download (linejs downloadPhoto): POST with
+				// an empty body, channel token + X-Line-Album headers.
+				return this.#obsDownload(req, path, send, sendJson);
+			}
 			if (path.startsWith("/obs/") || path.startsWith("/r/")) {
 				return this.#obsUpload(req, path, body, send);
 			}
@@ -2821,6 +2864,28 @@ export class LegyMock {
 		const tail = parts[3] ?? "";
 		const sidecar = tail.match(/^(.+)__(ud-preview|ud-hash)$/);
 		let oid;
+		if (parts[1] === "album" && tail) {
+			// Album upload: the oid is client-generated and stays the
+			// object key (x-obs-oid echoes it); no message is created.
+			oid = decodeURIComponent(tail);
+			this.state.obsObjects.set(oid, {
+				data: body,
+				contentType: obsContentType(params, headerValue(req.headers["content-type"])),
+				params,
+				path,
+			});
+			const hash = createHash("sha256").update(body).digest("hex");
+			this.#log({
+				obsUpload: path,
+				oid,
+				size: body.length,
+				type: params.type,
+				auth: auth.kind,
+				albumId: headerValue(req.headers["x-line-album"]),
+				chatId: headerValue(req.headers["x-line-mid"]),
+			});
+			return send(200, "", { "x-obs-oid": oid, "x-obs-hash": hash });
+		}
 		if (sidecar) {
 			oid = sidecar[1];
 			this.state.obsObjects.set(tail, {
@@ -2947,8 +3012,12 @@ export class LegyMock {
 				obj = this.state.obsObjects.get(oid);
 			}
 		} else {
-			oid = parts[parts.length - 1];
-			obj = this.state.obsObjects.get(oid);
+			// Album thumbnail form /r/album/a/<oid>/m1200: the size
+			// suffix is not part of the oid; the mock serves the
+			// original bytes for any m<digits> suffix.
+			const last = parts[parts.length - 1];
+			oid = /^m\d+$/.test(last) ? parts[parts.length - 2] : last;
+			obj = this.state.obsObjects.get(decodeURIComponent(oid ?? ""));
 		}
 		// Auth before existence (401, not 404, for unauthenticated
 		// probes); seed objects are exempt for direct <img> fetch.
@@ -2960,7 +3029,7 @@ export class LegyMock {
 			}
 		}
 		if (!obj) return send(404, "");
-		if (parts[4] === "object_info.obs") {
+		if ((parts[1] === "talk" || parts[1] === "g2") && parts[4] === "object_info.obs") {
 			return sendJson(200, {
 				oid,
 				svc: parts[1],
@@ -2994,26 +3063,287 @@ export class LegyMock {
 		});
 	}
 
+	// ---------- Album REST JSON mock (/ext/album/...) ----------
+	// Vyline-observed Moa form (iOS 26.12.1), NOT verified against the
+	// real server: channel 1375220249 channelAccessToken in
+	// X-Line-ChannelToken, target chat in X-Line-Chat-Id, HTTP POST
+	// with the logical method in x-lhm, { code, message, result }
+	// envelope. Errors use the HTTP status as code with result null
+	// (401 auth / 400 bad input / 404 unknown album / 409 duplicate
+	// title). Cursor pagination is offset-based (cursor = next offset
+	// as a string); the real cursor format is unknown. Like count /
+	// like operations are not modelled (no API found).
+
+	/** Album wire DTO (photoCount derived from the media list).
+	 * @param {MockAlbum} album @returns {Record<string, any>} */
+	#albumDto(album) {
+		return {
+			albumId: album.albumId,
+			chatId: album.chatId,
+			title: album.title,
+			photoCount: album.photos.length,
+			createTime: album.createTime,
+			updateTime: album.updateTime,
+		};
+	}
+
+	/** Album media wire DTO.
+	 * @param {MockAlbumPhoto} photo @returns {Record<string, any>} */
+	#albumPhotoDto(photo) {
+		return {
+			id: photo.photoId,
+			photoId: photo.photoId,
+			oid: photo.oid,
+			obsResourceId: { oid: photo.oid, sid: photo.sid, svc: "album" },
+			resourceType: photo.resourceType,
+			width: photo.width,
+			height: photo.height,
+			...(photo.shotTime !== undefined ? { shotTime: photo.shotTime } : {}),
+			createUserMid: photo.createUserMid,
+			createTime: photo.createTime,
+		};
+	}
+
+	/** @param {import("node:http").IncomingMessage} req @param {URL} url @param {string} path @param {Buffer} body @param {SendJsonFn} sendJson */
+	#albumApi(req, url, path, body, sendJson) {
+		const endpoint = path.slice("/ext/album".length);
+		const ok = (result) => sendJson(200, { code: 0, message: "success", result });
+		const fail = (status, message) => sendJson(status, { code: status, message, result: null });
+		const expected = `mock-channel-access-token-${ALBUM_CHANNEL_ID}`;
+		if (headerValue(req.headers["x-line-channeltoken"]) !== expected) {
+			this.#log({ albumApi: endpoint, authFailed: true });
+			return fail(401, "unauthorized");
+		}
+		if (req.method !== "POST") return fail(405, "mock: album API is POST + x-lhm");
+		let input = {};
+		if (body.length > 0) {
+			try {
+				input = JSON.parse(body.toString());
+			} catch {
+				return fail(400, "invalid JSON body");
+			}
+		}
+		const query = url.searchParams;
+		const chatId = headerValue(req.headers["x-line-chat-id"]);
+		const log = (extra = {}) =>
+			this.#log({
+				albumApi: endpoint,
+				lhm: headerValue(req.headers["x-lhm"]),
+				chatId,
+				...extra,
+			});
+		/** Offset cursor page over a createTimeDesc list.
+		 * @template T @param {T[]} items @param {number} pageSize
+		 * @returns {{ page: T[], nextCursor?: string, hasMore: boolean }} */
+		const page = (items, pageSize) => {
+			const offset = Number.parseInt(query.get("cursor") ?? "", 10) || 0;
+			const slice = items.slice(offset, offset + pageSize);
+			const hasMore = offset + pageSize < items.length;
+			return {
+				page: slice,
+				hasMore,
+				...(hasMore ? { nextCursor: String(offset + pageSize) } : {}),
+			};
+		};
+		/** @template {{ createTime: number }} T @param {T[]} items @returns {T[]} */
+		const byCreateDesc = (items) =>
+			[...items].sort((a, b) =>
+				query.get("orderBy") === "createTimeAsc"
+					? a.createTime - b.createTime
+					: b.createTime - a.createTime,
+			);
+
+		// All-chats album list (no X-Line-Chat-Id).
+		if (endpoint === "/moa/v2/albums") {
+			log();
+			const { page: albums, nextCursor, hasMore } = page(
+				byCreateDesc(this.state.albums),
+				Number.MAX_SAFE_INTEGER,
+			);
+			return ok({ albums: albums.map((a) => this.#albumDto(a)), nextCursor, hasMore });
+		}
+
+		if (!chatId) return fail(400, "mock: X-Line-Chat-Id required");
+		const chatAlbums = () => this.state.albums.filter((a) => a.chatId === chatId);
+
+		if (endpoint === "/api/v6/albums") {
+			log();
+			const { page: albums, nextCursor, hasMore } = page(
+				byCreateDesc(chatAlbums()),
+				Number.MAX_SAFE_INTEGER,
+			);
+			return ok({ albums: albums.map((a) => this.#albumDto(a)), nextCursor, hasMore });
+		}
+		if (endpoint === "/api/v6/albums/preview") {
+			log();
+			const pageSize = Number.parseInt(query.get("pageSize") ?? "", 10) || 2;
+			const thumbnailCount = Number.parseInt(query.get("thumbnailCount") ?? "", 10) || 1;
+			const albums = byCreateDesc(chatAlbums())
+				.slice(0, pageSize)
+				.map((a) => ({
+					...this.#albumDto(a),
+					// Thumbnail field shape is unverified; oid list is
+					// the minimum a chat-menu preview needs.
+					thumbnails: byCreateDesc(a.photos)
+						.slice(0, thumbnailCount)
+						.map((photo) => ({
+							oid: photo.oid,
+							obsResourceId: { oid: photo.oid, sid: photo.sid, svc: "album" },
+							resourceType: photo.resourceType,
+						})),
+				}));
+			return ok({ albums });
+		}
+		if (endpoint === "/api/v6/albums/create") {
+			const title = typeof input.title === "string" ? input.title : "";
+			if (!title.trim()) return fail(400, "mock: title required");
+			let finalTitle = title;
+			if (chatAlbums().some((a) => a.title === finalTitle)) {
+				if (query.get("modifyDuplicateTitle") === "false") {
+					return fail(409, "mock: duplicate album title");
+				}
+				let n = 2;
+				while (chatAlbums().some((a) => a.title === `${title} (${n})`)) n++;
+				finalTitle = `${title} (${n})`;
+			}
+			const now = Date.now();
+			/** @type {MockAlbum} */
+			const album = {
+				albumId: String(++this.state.albumSeq),
+				chatId,
+				title: finalTitle,
+				createTime: now,
+				updateTime: now,
+				photos: [],
+			};
+			this.state.albums.push(album);
+			log({ albumId: album.albumId, title: finalTitle });
+			return ok({ album: this.#albumDto(album), albumId: album.albumId });
+		}
+
+		const match = endpoint.match(/^\/api\/v6\/albums\/([^/]+)\/(.+)$/);
+		if (!match) return fail(404, `mock: unknown album endpoint ${endpoint}`);
+		const albumId = decodeURIComponent(match[1]);
+		const action = match[2];
+		const album = chatAlbums().find((a) => a.albumId === albumId);
+		if (!album) return fail(404, "mock: album not found in chat");
+		log({ albumId, action });
+
+		if (action === "update") {
+			const title = typeof input.title === "string" ? input.title : "";
+			if (!title.trim()) return fail(400, "mock: title required");
+			album.title = title;
+			album.updateTime = Date.now();
+			return ok({ album: this.#albumDto(album) });
+		}
+		if (action === "delete") {
+			this.state.albums = this.state.albums.filter((a) => a !== album);
+			return ok({});
+		}
+		if (action === "share") {
+			// Wire form only: what the real server posts to the talk is
+			// unverified, so the mock records the share and posts nothing.
+			this.#log({ albumShare: albumId, chatId });
+			return ok({});
+		}
+		if (action === "photos") {
+			const pageSize = Number.parseInt(query.get("pageSize") ?? "", 10) || 100;
+			let photos = byCreateDesc(album.photos);
+			const filterType = query.get("filterType");
+			if (filterType === "IMAGE" || filterType === "VIDEO") {
+				photos = photos.filter((photo) => photo.resourceType === filterType);
+			}
+			const targetUser = query.get("targetUser");
+			if (targetUser) photos = photos.filter((photo) => photo.createUserMid === targetUser);
+			const { page: slice, nextCursor } = page(photos, pageSize);
+			const include = query.get("include") ?? "";
+			return ok({
+				photos: slice.map((photo) => this.#albumPhotoDto(photo)),
+				...(nextCursor ? { nextCursor } : {}),
+				...(include.includes("album") || include === "all"
+					? { album: this.#albumDto(album) }
+					: {}),
+				// countLimits shape is unverified; limits are the
+				// i18n-documented caps (1000 media / 100 videos).
+				...(include.includes("countLimits")
+					? { countLimits: { maxPhotoCount: 1000, maxVideoCount: 100 } }
+					: {}),
+			});
+		}
+		if (action === "photos/create") {
+			if (!Array.isArray(input.photos) || input.photos.length === 0) {
+				return fail(400, "mock: photos required");
+			}
+			const created = [];
+			for (const item of input.photos) {
+				const oid = item?.obsResourceId?.oid;
+				if (typeof oid !== "string" || !oid) {
+					return fail(400, "mock: photos[].obsResourceId.oid required");
+				}
+				const resourceType = item.resourceType === "VIDEO" ? "VIDEO" : "IMAGE";
+				/** @type {MockAlbumPhoto} */
+				const photo = {
+					photoId: String(++this.state.albumPhotoSeq),
+					oid,
+					sid:
+						typeof item.obsResourceId.sid === "string"
+							? item.obsResourceId.sid
+							: resourceType === "VIDEO"
+								? "v"
+								: "a",
+					resourceType,
+					width: typeof item.width === "number" ? item.width : 0,
+					height: typeof item.height === "number" ? item.height : 0,
+					...(typeof item.shotTime === "number" ? { shotTime: item.shotTime } : {}),
+					createUserMid: SELF_MID,
+					createTime: Date.now(),
+				};
+				album.photos.push(photo);
+				created.push(this.#albumPhotoDto(photo));
+			}
+			album.updateTime = Date.now();
+			return ok({ photos: created });
+		}
+		if (action === "photos/delete") {
+			if (!Array.isArray(input.photoIds) || input.photoIds.length === 0) {
+				return fail(400, "mock: photoIds required");
+			}
+			const ids = new Set(input.photoIds.map(String));
+			const before = album.photos.length;
+			album.photos = album.photos.filter((photo) => !ids.has(photo.photoId));
+			album.updateTime = Date.now();
+			return ok({ deletedCount: before - album.photos.length });
+		}
+		return fail(404, `mock: unknown album action ${action}`);
+	}
+
 	// ---------- Note REST JSON mock ----------
-	// Group note (/ext/note/nt/api/v57/...): vyline form, measured on
-	// the real server (list returned code 0): HOME channel 1341209850,
+	// Group note (/ext/note/nt/api/v57/...): measured real JSON shape
+	// (anonymized; values here are dummies): HOME channel 1341209850,
 	// its channelAccessToken in X-Line-ChannelToken, homeId query, and
 	// {post,comment,like}/... endpoints. The old form (NOTE channel
 	// 1655599932 + field-1 token + chatMid) measured code 401 there and
-	// is rejected here. The author/count field names in postInfo and
-	// the comment shape are plausible but NOT verified (only the empty
-	// list shape homeInfo-only was measured).
-	// Square note (/sn/api/v57/...): flat DTO contract shared with
-	// linejs-app, NOT verified against the real server; only the auth
-	// token follows the group side (channelAccessToken of 1657618623,
-	// because the app extracts it the same way for both).
+	// is rejected here. post/get answers result.feed.post with
+	// comments and statisticInfo embedded; list keeps
+	// { homeInfo, posts: [{ post }] } with the same post shape and no
+	// embedded comments. comment/getList is kept even though the app
+	// no longer needs it (request-log checks use it as a tripwire).
+	// Square note (/sn/api/v57/...): APK form (2026-12-21 analysis),
+	// NOT live-verified. Same Note API as group, routed by homeId:
+	// channelAccessToken of 1657618623, homeId = Square mid ("s..."),
+	// sourceType query, postInfo/contents bodies, list as
+	// result.feeds[], detail as result.feed.post with comments
+	// embedded. The old flat { chatMid, title, body } DTO form is
+	// abolished. Internal MockNote.chatMid holds the homeId (group
+	// mid or Square mid) for both kinds.
 	// GET /sn and GET /ext/note/nt themselves keep the measured error
 	// pages (handled in #handle before this routing).
 	// Envelope: { code, message, result }; errors use the HTTP status
-	// as code with result null (401 auth / 400 missing param / 404
-	// unknown homeId, chatMid or post).
+	// as code with result null (401 auth / 400 missing param or wrong
+	// sourceType / 404 unknown homeId or post).
 
-	/** Flat note DTO (Square note REST + admin state).
+	/** Flat note DTO (admin state only; not a wire shape). chatMid
+	 * holds the homeId (group mid or Square mid).
 	 * @param {MockNote} note @returns {NoteDto} */
 	#noteDto(note) {
 		return {
@@ -3028,10 +3358,13 @@ export class LegyMock {
 			likeCount: note.likedBy.length,
 			likedByMe: note.likedBy.includes(SELF_MID),
 			commentCount: note.comments.length,
+			comments: [...note.comments]
+				.sort((a, b) => a.createdAt - b.createdAt)
+				.map((c) => this.#noteCommentDto(c)),
 		};
 	}
 
-	/** Flat comment DTO (Square note REST + admin state).
+	/** Flat comment DTO (admin state only; not a wire shape).
 	 * @param {MockNoteComment} comment @returns {NoteCommentDto} */
 	#noteCommentDto(comment) {
 		return {
@@ -3044,54 +3377,123 @@ export class LegyMock {
 		};
 	}
 
-	/** vyline group-note post: { postInfo, contents } with the note
-	 * text in contents.text (notes have no title).
-	 * @param {MockNote} note @returns {GroupNotePostDto} */
-	#groupNotePost(note) {
+	/** Note userInfo (post author / comment author, group + Square).
+	 * @param {string} mid @param {string} nickname
+	 * @returns {NoteUserInfoWireDto} */
+	#noteUserInfo(mid, nickname) {
+		return { mid, nickname, pictureUrl: "", userValid: true, writerMid: mid };
+	}
+
+	/** Note post in the measured real shape (group + Square).
+	 * contents.text is
+	 * omitted when empty (media-only note). With detail, comments and
+	 * statisticInfo are embedded (post/get's result.feed.post);
+	 * list/create/update/like omit them.
+	 * @param {MockNote} note @param {{ detail?: boolean }} [opts]
+	 * @returns {NotePostWireDto} */
+	#notePostWire(note, { detail = false } = {}) {
 		return {
+			userInfo: this.#noteUserInfo(note.authorMid, note.authorName),
 			postInfo: {
-				postId: note.postId,
 				homeId: note.chatMid,
-				createdTime: note.createdAt,
-				updatedTime: note.updatedAt,
-				authorMid: note.authorMid,
-				authorName: note.authorName,
+				postId: note.postId,
 				likeCount: note.likedBy.length,
-				likedByMe: note.likedBy.includes(SELF_MID),
 				commentCount: note.comments.length,
+				liked: note.likedBy.includes(SELF_MID),
 				readPermission: { homeID: note.chatMid, type: "ALL", gids: [] },
 				editableContents: ["ALL"],
+				createdTime: note.createdAt,
+				updatedTime: note.updatedAt,
 			},
 			contents: {
-				text: note.text,
-				textMeta: [],
-				sticonMetas: [],
-				contentsStyle: note.contentsStyle ?? "DEFAULT",
-				stickers: [],
-				locations: [],
-				media: [],
+				...(note.text ? { text: note.text } : {}),
+				contentsStyle: {
+					mediaStyle: { displayType: note.mediaDisplayType ?? "DEFAULT" },
+				},
+				media: (note.media ?? []).map((m) => ({
+					width: m.width,
+					height: m.height,
+					type: m.type,
+					size: m.size,
+					objectId: m.objectId,
+					postId: m.postId ?? note.postId,
+					serviceName: m.serviceName,
+					obsNamespace: m.obsNamespace,
+				})),
 			},
+			...(detail
+				? {
+						comments: [...note.comments]
+							.sort((a, b) => a.createdAt - b.createdAt)
+							.map((c) => this.#noteCommentWire(c)),
+						statisticInfo: { contentType: 0 },
+					}
+				: {}),
 		};
 	}
 
-	/** vyline group-note comment.
-	 * @param {MockNoteComment} comment @returns {GroupNoteCommentDto} */
-	#groupNoteCommentDto(comment) {
+	/** Note comment in the measured real shape (group + Square).
+	 * Comment likes
+	 * are not modelled, so liked/likeCount stay false/0.
+	 * @param {MockNoteComment} comment @returns {NoteCommentWireDto} */
+	#noteCommentWire(comment) {
 		return {
-			commentId: comment.commentId,
-			contentId: comment.postId,
 			commentText: comment.text,
+			contentsList: [],
+			userInfo: this.#noteUserInfo(comment.authorMid, comment.authorName),
+			postId: comment.postId,
+			liked: false,
+			likeCount: 0,
 			createdTime: comment.createdAt,
-			authorMid: comment.authorMid,
-			authorName: comment.authorName,
+			commentId: comment.commentId,
 		};
 	}
 
-	/** @param {string} chatMid @returns {{ authorMid: string, authorName: string }} */
-	#noteAuthorFor(chatMid) {
-		const chat = this.#squareChatOf(chatMid);
-		if (chat) {
-			const self = this.#selfSquareMember(chat.squareMid);
+	/** contents.contentsStyle from a create/update body: the real
+	 * { mediaStyle: { displayType } } object, or a bare displayType
+	 * string. Returns undefined when absent/unusable.
+	 * @param {any} style @returns {string | undefined} */
+	#noteDisplayType(style) {
+		if (typeof style === "string") return style;
+		const displayType = style?.mediaStyle?.displayType;
+		return typeof displayType === "string" ? displayType : undefined;
+	}
+
+	/** contents.media from a create/update body, narrowed to the
+	 * wire fields (items without an objectId are dropped). Returns
+	 * undefined when media is absent/not an array.
+	 * @param {any} media @returns {MockNoteMedia[] | undefined} */
+	#noteMediaInput(media) {
+		if (!Array.isArray(media)) return undefined;
+		const num = (/** @type {any} */ v) =>
+			typeof v === "number" && Number.isFinite(v) ? v : 0;
+		const str = (/** @type {any} */ v) => (typeof v === "string" ? v : "");
+		return media
+			.filter((m) => m && typeof m.objectId === "string" && m.objectId)
+			.map((m) => ({
+				width: num(m.width),
+				height: num(m.height),
+				type: str(m.type),
+				size: num(m.size),
+				objectId: m.objectId,
+				...(typeof m.postId === "string" && m.postId
+					? { postId: m.postId }
+					: {}),
+				serviceName: str(m.serviceName),
+				obsNamespace: str(m.obsNamespace),
+			}));
+	}
+
+	/** Author for a note created in this home. Square homes (homeId =
+	 * Square mid) author as the self square member; group homes as
+	 * SELF_MID.
+	 * @param {string} homeId @returns {{ authorMid: string, authorName: string }} */
+	#noteAuthorFor(homeId) {
+		const squareMid = this.state.squares.some((sq) => sq.mid === homeId)
+			? homeId
+			: this.#squareChatOf(homeId)?.squareMid;
+		if (squareMid) {
+			const self = this.#selfSquareMember(squareMid);
 			return {
 				authorMid: self?.squareMemberMid ?? SELF_MID,
 				authorName: self?.displayName ?? this.state.profile.displayName,
@@ -3104,22 +3506,15 @@ export class LegyMock {
 	#noteApi(req, url, path, body, sendJson) {
 		const isSquare = path.startsWith("/sn/api/");
 		const prefix = isSquare ? "/sn" : "/ext/note/nt";
-		let endpoint = path.slice(prefix.length);
-		if (isSquare) {
-			// Square only: accept both /api/v57/comment|like/... and
-			// the /api/v57/post/comment|like/... aliases.
-			endpoint = endpoint
-				.replace("/api/v57/post/comment/", "/api/v57/comment/")
-				.replace("/api/v57/post/like/", "/api/v57/like/");
-		}
+		const endpoint = path.slice(prefix.length);
 		// Both sides authenticate with the channelAccessToken (field 5
 		// of the channel-token response), never the field-1 token.
 		const expected = `mock-channel-access-token-${isSquare ? SQUARE_NOTE_CHANNEL_ID : NOTE_CHANNEL_ID}`;
 		if (headerValue(req.headers["x-line-channeltoken"]) !== expected) {
+			this.#log({ noteApi: endpoint, square: isSquare, authFailed: true });
 			return sendJson(401, { code: 401, message: "unauthorized", result: null });
 		}
-		const ok = (result) =>
-			sendJson(200, { code: 0, message: isSquare ? "ok" : "success", result });
+		const ok = (result) => sendJson(200, { code: 0, message: "success", result });
 		const fail = (status, message) => sendJson(status, { code: status, message, result: null });
 		let input = {};
 		if (req.method === "POST" && body.length > 0) {
@@ -3129,11 +3524,24 @@ export class LegyMock {
 				return fail(400, "invalid JSON body");
 			}
 		}
+		// Request log carries the wire form (never the token): which
+		// home/sourceType/lhm and which body keys, so QA can tell the
+		// APK form from the abolished flat form at a glance.
+		this.#log({
+			noteApi: endpoint,
+			square: isSquare,
+			method: req.method,
+			lhm: headerValue(req.headers["x-lhm"]),
+			homeId: url.searchParams.get("homeId"),
+			sourceType: url.searchParams.get("sourceType"),
+			hasRuid: url.searchParams.has("ruid"),
+			bodyKeys: Object.keys(input).sort(),
+		});
 		const ctx = { method: req.method, endpoint, url, input, ok, fail };
 		return isSquare ? this.#squareNoteApi(ctx) : this.#groupNoteApi(ctx);
 	}
 
-	/** Group note REST (vyline form). homeId is the group chatMid.
+	/** Group note REST (measured real shape). homeId is the group chatMid.
 	 * @param {{ method: string, endpoint: string, url: URL, input: any,
 	 *   ok: (result: any) => void, fail: (status: number, message: string) => void }} ctx */
 	#groupNoteApi({ method, endpoint, url, input, ok, fail }) {
@@ -3160,17 +3568,23 @@ export class LegyMock {
 				return ok({
 					homeInfo: { homeId },
 					...(posts.length
-						? { posts: posts.map((n) => ({ post: this.#groupNotePost(n) })) }
+						? { posts: posts.map((n) => ({ post: this.#notePostWire(n) })) }
 						: {}),
 				});
 			}
 			case "GET /api/v57/post/get.json": {
 				const note = findNote(url.searchParams.get("postId"));
 				if (!note) return fail(404, "post not found");
-				return ok({ post: this.#groupNotePost(note) });
+				// Measured shape: result.feed.post, comments and
+				// statisticInfo embedded in the post.
+				return ok({ feed: { post: this.#notePostWire(note, { detail: true }) } });
 			}
 			case "POST /api/v57/post/create.json": {
 				const now = Date.now();
+				const mediaDisplayType = this.#noteDisplayType(
+					input.contents?.contentsStyle,
+				);
+				const media = this.#noteMediaInput(input.contents?.media);
 				const note = {
 					postId: `mock-note-${++S.noteSeq}`,
 					chatMid: homeId,
@@ -3180,12 +3594,11 @@ export class LegyMock {
 					updatedAt: now,
 					likedBy: [],
 					comments: [],
-					...(typeof input.contents?.contentsStyle === "string"
-						? { contentsStyle: input.contents.contentsStyle }
-						: {}),
+					...(mediaDisplayType !== undefined ? { mediaDisplayType } : {}),
+					...(media !== undefined ? { media } : {}),
 				};
 				S.notes.push(note);
-				return ok({ post: this.#groupNotePost(note) });
+				return ok({ post: this.#notePostWire(note) });
 			}
 			case "POST /api/v57/post/update.json": {
 				const note = findNote(input.postInfo?.postId);
@@ -3193,11 +3606,16 @@ export class LegyMock {
 				if (input.contents?.text !== undefined) {
 					note.text = String(input.contents.text);
 				}
-				if (typeof input.contents?.contentsStyle === "string") {
-					note.contentsStyle = input.contents.contentsStyle;
+				const mediaDisplayType = this.#noteDisplayType(
+					input.contents?.contentsStyle,
+				);
+				if (mediaDisplayType !== undefined) {
+					note.mediaDisplayType = mediaDisplayType;
 				}
+				const media = this.#noteMediaInput(input.contents?.media);
+				if (media !== undefined) note.media = media;
 				note.updatedAt = Date.now();
-				return ok({ post: this.#groupNotePost(note) });
+				return ok({ post: this.#notePostWire(note) });
 			}
 			case "POST /api/v57/post/delete.json": {
 				const postId = url.searchParams.get("postId");
@@ -3213,7 +3631,7 @@ export class LegyMock {
 				if (!note) return fail(404, "post not found");
 				const comments = [...note.comments]
 					.sort((a, b) => a.createdAt - b.createdAt)
-					.map((c) => this.#groupNoteCommentDto(c));
+					.map((c) => this.#noteCommentWire(c));
 				return ok({ comments });
 			}
 			case "POST /api/v57/comment/create.json": {
@@ -3227,121 +3645,182 @@ export class LegyMock {
 					createdAt: Date.now(),
 				};
 				note.comments.push(comment);
-				return ok({ comment: this.#groupNoteCommentDto(comment) });
+				return ok({ comment: this.#noteCommentWire(comment) });
 			}
 			case "POST /api/v57/like/create.json": {
 				const note = findNote(input.contentId);
 				if (!note) return fail(404, "post not found");
 				if (!note.likedBy.includes(SELF_MID)) note.likedBy.push(SELF_MID);
-				return ok({ post: this.#groupNotePost(note) });
+				return ok({ post: this.#notePostWire(note) });
 			}
 			case "POST /api/v57/like/cancel.json": {
 				const note = findNote(url.searchParams.get("contentId"));
 				if (!note) return fail(404, "post not found");
 				note.likedBy = note.likedBy.filter((mid) => mid !== SELF_MID);
-				return ok({ post: this.#groupNotePost(note) });
+				return ok({ post: this.#notePostWire(note) });
 			}
 			default:
 				return fail(404, `unknown note endpoint: ${method} ${endpoint}`);
 		}
 	}
 
-	/** Square note REST (flat DTO form, unverified; see header note).
+	/** Square note REST (APK form, not live-verified; see header note).
+	 * homeId is the Square mid ("s..."), required on every operation;
+	 * a squareChatMid ("m...") homeId is unknown here, and the old flat
+	 * { chatMid, title, body } form is rejected. sourceType is checked
+	 * against the values linejs sends: SQUARE_POST_LIST (APK-confirmed
+	 * for the list; assumed for create/update) and POST_END (assumed
+	 * detail context for comment/like, mirroring GROUPHOME_END).
+	 * Delete / like-cancel are GET in the APK; the mock accepts the
+	 * legy gateway form linejs sends (POST + x-lhm, query only), the
+	 * same as the group side.
 	 * @param {{ method: string, endpoint: string, url: URL, input: any,
 	 *   ok: (result: any) => void, fail: (status: number, message: string) => void }} ctx */
 	#squareNoteApi({ method, endpoint, url, input, ok, fail }) {
 		const S = this.state;
-		const findNote = (postId) => S.notes.find((n) => n.postId === postId);
-		const postId = input.postId ?? url.searchParams.get("postId");
+		const homeId = url.searchParams.get("homeId");
+		if (!homeId) return fail(400, "homeId required");
+		if (!S.squares.some((sq) => sq.mid === homeId)) {
+			return fail(404, "home not found");
+		}
+		const sourceType = url.searchParams.get("sourceType");
+		/** @param {string} expected @returns {boolean} */
+		const sourceOk = (expected) => sourceType === expected;
+		const findNote = (postId) =>
+			S.notes.find((n) => n.postId === postId && n.chatMid === homeId);
 
 		switch (`${method} ${endpoint}`) {
 			case "GET /api/v57/post/list.json": {
-				const chatMid = url.searchParams.get("chatMid");
-				if (!chatMid) return fail(400, "chatMid required");
-				const posts = S.notes
-					.filter((n) => n.chatMid === chatMid)
-					.sort((a, b) => b.createdAt - a.createdAt)
-					.map((n) => this.#noteDto(n));
-				return ok({ posts });
+				if (!sourceOk("SQUARE_POST_LIST")) {
+					return fail(400, "sourceType=SQUARE_POST_LIST required");
+				}
+				// likeLimit / commentLimit / showVideoPostsOnly are
+				// accepted and ignored (no embedded likes/comments).
+				let posts = S.notes
+					.filter((n) => n.chatMid === homeId)
+					.sort((a, b) => b.createdAt - a.createdAt);
+				const postLimit = Number(url.searchParams.get("postLimit"));
+				if (Number.isInteger(postLimit) && postLimit > 0) {
+					posts = posts.slice(0, postLimit);
+				}
+				// APK list shape: result.feeds[] of { post }. The empty
+				// shape is unverified; feeds: [] is assumed.
+				return ok({ feeds: posts.map((n) => ({ post: this.#notePostWire(n) })) });
 			}
 			case "GET /api/v57/post/get.json": {
-				const note = findNote(postId);
+				const note = findNote(url.searchParams.get("postId"));
 				if (!note) return fail(404, "post not found");
-				return ok({ post: this.#noteDto(note) });
+				// likeLimit=-1 / commentLimit=-1 accepted and ignored;
+				// comments are always embedded (group post/get shape).
+				return ok({ feed: { post: this.#notePostWire(note, { detail: true }) } });
 			}
 			case "POST /api/v57/post/create.json": {
-				const { chatMid, title, body: noteBody } = input;
-				if (!chatMid) return fail(400, "chatMid required");
-				const known =
-					this.#chatOf(chatMid) || this.#squareChatOf(chatMid);
-				if (!known) return fail(404, "chat not found");
+				if (!sourceOk("SQUARE_POST_LIST")) {
+					return fail(400, "sourceType=SQUARE_POST_LIST required");
+				}
+				if (!url.searchParams.get("ruid")) return fail(400, "ruid required");
+				if (!input.postInfo || !input.contents) {
+					return fail(400, "postInfo/contents required");
+				}
 				const now = Date.now();
+				const mediaDisplayType = this.#noteDisplayType(input.contents.contentsStyle);
+				const media = this.#noteMediaInput(input.contents.media);
 				const note = {
 					postId: `mock-note-${++S.noteSeq}`,
-					chatMid,
-					text: [title, noteBody].filter(Boolean).join("\n\n"),
-					...this.#noteAuthorFor(chatMid),
+					chatMid: homeId,
+					text: String(input.contents.text ?? ""),
+					...this.#noteAuthorFor(homeId),
 					createdAt: now,
 					updatedAt: now,
 					likedBy: [],
 					comments: [],
+					...(mediaDisplayType !== undefined ? { mediaDisplayType } : {}),
+					...(media !== undefined ? { media } : {}),
 				};
 				S.notes.push(note);
-				return ok({ post: this.#noteDto(note) });
+				// Create/update/like result shape is unverified; the
+				// group { post } shape is assumed.
+				return ok({ post: this.#notePostWire(note) });
 			}
 			case "POST /api/v57/post/update.json": {
-				const note = findNote(postId);
-				if (!note) return fail(404, "post not found");
-				if (input.title !== undefined || input.body !== undefined) {
-					note.text = [input.title, input.body].filter(Boolean).join("\n\n");
+				if (!sourceOk("SQUARE_POST_LIST")) {
+					return fail(400, "sourceType=SQUARE_POST_LIST required");
 				}
+				if (!input.contents) return fail(400, "postInfo/contents required");
+				const note = findNote(input.postInfo?.postId);
+				if (!note) return fail(404, "post not found");
+				if (input.contents.text !== undefined) {
+					note.text = String(input.contents.text);
+				}
+				const mediaDisplayType = this.#noteDisplayType(input.contents.contentsStyle);
+				if (mediaDisplayType !== undefined) {
+					note.mediaDisplayType = mediaDisplayType;
+				}
+				const media = this.#noteMediaInput(input.contents.media);
+				if (media !== undefined) note.media = media;
 				note.updatedAt = Date.now();
-				return ok({ post: this.#noteDto(note) });
+				return ok({ post: this.#notePostWire(note) });
 			}
 			case "POST /api/v57/post/delete.json": {
-				const idx = S.notes.findIndex((n) => n.postId === postId);
+				const postId = url.searchParams.get("postId");
+				const idx = S.notes.findIndex(
+					(n) => n.postId === postId && n.chatMid === homeId,
+				);
 				if (idx === -1) return fail(404, "post not found");
-				const [removed] = S.notes.splice(idx, 1);
-				return ok({ post: this.#noteDto(removed), deleted: true });
+				S.notes.splice(idx, 1);
+				return ok({ deleted: true });
 			}
 			case "GET /api/v57/comment/getList.json": {
-				const note = findNote(postId);
+				const note = findNote(url.searchParams.get("contentId"));
 				if (!note) return fail(404, "post not found");
+				// actorId / scrollId / limit accepted and ignored
+				// (no paging in the mock).
 				const comments = [...note.comments]
 					.sort((a, b) => a.createdAt - b.createdAt)
-					.map((c) => this.#noteCommentDto(c));
+					.map((c) => this.#noteCommentWire(c));
 				return ok({ comments });
 			}
 			case "POST /api/v57/comment/create.json": {
-				const note = findNote(postId);
+				if (!sourceOk("POST_END")) {
+					return fail(400, "sourceType=POST_END required");
+				}
+				if (!url.searchParams.get("ruid")) return fail(400, "ruid required");
+				const note = findNote(input.contentId);
 				if (!note) return fail(404, "post not found");
 				const comment = {
 					commentId: `mock-note-comment-${++S.noteCommentSeq}`,
 					postId: note.postId,
 					...this.#noteAuthorFor(note.chatMid),
-					text: input.text ?? "",
+					text: String(input.commentText ?? ""),
 					createdAt: Date.now(),
 				};
 				note.comments.push(comment);
-				return ok({ comment: this.#noteCommentDto(comment), post: this.#noteDto(note) });
+				return ok({ comment: this.#noteCommentWire(comment) });
 			}
 			case "POST /api/v57/like/create.json": {
-				const note = findNote(postId);
+				if (!sourceOk("POST_END")) {
+					return fail(400, "sourceType=POST_END required");
+				}
+				if (!url.searchParams.get("ruid")) return fail(400, "ruid required");
+				const note = findNote(input.contentId);
 				if (!note) return fail(404, "post not found");
+				// likedBy holds SELF_MID internally even for Square
+				// notes (author is the squareMemberMid); only the
+				// derived liked boolean reaches the wire.
 				if (!note.likedBy.includes(SELF_MID)) note.likedBy.push(SELF_MID);
-				return ok({ post: this.#noteDto(note) });
+				return ok({ post: this.#notePostWire(note) });
 			}
 			case "POST /api/v57/like/cancel.json": {
-				const note = findNote(postId);
+				if (!sourceOk("POST_END")) {
+					return fail(400, "sourceType=POST_END required");
+				}
+				const note = findNote(url.searchParams.get("contentId"));
 				if (!note) return fail(404, "post not found");
 				note.likedBy = note.likedBy.filter((mid) => mid !== SELF_MID);
-				return ok({ post: this.#noteDto(note) });
+				return ok({ post: this.#notePostWire(note) });
 			}
 			default:
-				if (endpoint.startsWith("/api/v57/post/")) {
-					return fail(404, `unknown note endpoint: ${method} ${endpoint}`);
-				}
-				return fail(404, "not found");
+				return fail(404, `unknown note endpoint: ${method} ${endpoint}`);
 		}
 	}
 
@@ -3364,10 +3843,11 @@ export class LegyMock {
 				squareMembers: S.squareMembers,
 				squareMessages: S.squareMessages,
 				squareEventSeq: S.squareEventSeq,
+				albums: S.albums,
 				notes: S.notes.map((n) => ({
 					...this.#noteDto(n),
 					likedBy: n.likedBy,
-					comments: n.comments.map((c) => this.#noteCommentDto(c)),
+					...(n.media ? { media: n.media } : {}),
 				})),
 				messages: S.messages.map((m) => ({
 					...m,
