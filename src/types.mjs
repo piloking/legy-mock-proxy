@@ -128,10 +128,11 @@
  */
 
 /**
- * @typedef {Omit<Partial<import("@evex-dev/linejs-types").Square>, "type" | "state" | "joinMethod"> & {
+ * @typedef {Omit<Partial<import("@evex-dev/linejs-types").Square>, "type" | "state" | "joinMethod" | "adultOnly"> & {
  *   mid: string, name: string, type?: number, state?: number,
- *   invitationTicket?: string, joinMethodType?: number,
- *   joinApprovalMessage?: string, joinCode?: string,
+ *   adultOnly?: number, invitationTicket?: string,
+ *   joinMethodType?: number, joinApprovalMessage?: string,
+ *   joinCode?: string,
  * }} MockSquare
  */
 

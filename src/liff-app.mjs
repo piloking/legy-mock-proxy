@@ -17,6 +17,12 @@
 //   (#liff-scheme-link-other, liffId "mock-other-liff"). The
 //   feature_token value here is a dummy ("mock-carried-feature");
 //   never put a real one in this page.
+// - line://square/createSquare?octid=mock-ref navigation, for QA
+//   of the host's in-LIFF line:// interception (open-chat creation
+//   screen). Anchor (#line-scheme-link) and location.assign button
+//   (#line-scheme-assign) variants, same shape as the liff://
+//   triggers. The octid value is a fixed dummy ("mock-ref");
+//   never put a real one in this page.
 // Results are rendered as text so QA can assert them.
 export const LIFF_APP_HTML = `<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>モックLIFF</title></head>
@@ -34,6 +40,8 @@ export const LIFF_APP_HTML = `<!doctype html>
 <a id="liff-scheme-link" href="#">liff://同一アプリ（無視される）</a>
 <button id="liff-scheme-assign" type="button">liff://assign同一アプリ（無視される）</button>
 <a id="liff-scheme-link-other" href="liff://app/mock-other-liff?feature_token=mock-carried-feature&foo=bar&baz=qux">liff://別アプリへ遷移</a>
+<a id="line-scheme-link" href="line://square/createSquare?octid=mock-ref">line://オープンチャット作成へ遷移</a>
+<button id="line-scheme-assign" type="button">line://assignオープンチャット作成へ遷移</button>
 <script>
 const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
 const accessToken = hash.get("access_token");
@@ -48,6 +56,9 @@ const schemeUrl = "liff://app/" + encodeURIComponent(liffId) +
 document.getElementById("liff-scheme-link").href = schemeUrl;
 document.getElementById("liff-scheme-assign").onclick = () => {
   location.assign(schemeUrl);
+};
+document.getElementById("line-scheme-assign").onclick = () => {
+  location.assign("line://square/createSquare?octid=mock-ref");
 };
 const statusEl = document.getElementById("status");
 const profileEl = document.getElementById("profile");

@@ -212,6 +212,17 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   totalCount）/ `approveSquareMembers` / `rejectSquareMembers` /
   `leaveSquare` / `leaveSquareChat` / `getInvitationTicketUrl` /
   `inviteToSquare`（招待者は JOIN_REQUESTED になり承認で参加）/
+  `createSquare`（`{reqSeq, square{name,desc,searchable,joinMethod,
+  categoryId,...}, creator{displayName}}` →
+  `{square,creator,authority,status,featureSet,noteStatus,
+  squareChat,squareChatStatus,squareChatMember,
+  squareChatFeatureSet}`。作成したSquare・ADMINのcreator・
+  Square名のSQUARE_DEFAULTチャットが状態に materialize し、
+  `getJoinedSquares` / `getJoinedSquareChats` / 招待ticket解決に
+  出て、`fetchMyEvents` には `NOTIFIED_CREATE_SQUARE_MEMBER` +
+  `NOTIFIED_CREATE_SQUARE_CHAT_MEMBER` が載る。CODEでコード未指定
+  の場合はmockコードを生成しcreator（ADMIN）に見せる。空名・
+  不正joinMethodは ILLEGAL_ARGUMENT）/
   `joinSquare` / `findSquareByInvitationTicketV2` /
   `getSquareAuthority` / `getSquareEmid` + OBS
   `POST /r/g2/member/<squareMemberMid>`（Square内アイコン）。
@@ -363,7 +374,13 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   mockトークン群・scopes。`mock-consent-required` は
   CONSENT_REQUIRED例外）、テストLIFFページ `/liff-app/<liffId>`
   （hashトークン読取・getProfile/sendMessages fetch・
-  window._liffブリッジ呼び出し）、api.line.me代替
+  window._liffブリッジ呼び出し。遷移トリガーとして
+  `liff://` 同一アプリ（`#liff-scheme-link` /
+  `#liff-scheme-assign`、無視される）・別アプリ
+  （`#liff-scheme-link-other`）と、オープンチャット作成への
+  `line://square/createSquare?octid=mock-ref`
+  （`#line-scheme-link` / `#line-scheme-assign`。octidは固定
+  ダミー）を持つ）、api.line.me代替
   `/mock-api/v2/profile`・`/mock-api/message/v3/share`
   （Bearer mockトークン必須、送信はadmin stateのliffSharesに記録）。
 - mockログイン情報: QR PIN `123456` /
@@ -492,7 +509,8 @@ channel token発行〜note REST一式、proxy経由の Square/note）も含む�
 - 通話（PLANET UDP）と QUIC は対象外。上流TLSフィンガープリントは
   実アプリと異なる。
 - mock backend: call/timeline/LIFF なし、Squareは上記RPCのみ
-  （作成・参加・招待・スレッド・announcement等は NOT_IMPLEMENTED）、
+  （スレッド・announcement・SquareChat作成/削除等は
+  NOT_IMPLEMENTED）、
   note REST契約は実サーバー未検証、group E2EE鍵は
   `E2EE_RETRY_PLAIN`、状態はメモリ内のみ、push `/PUSH`（HTTP/2）は
   未実装で sync polling を使う。

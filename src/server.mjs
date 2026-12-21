@@ -7,7 +7,7 @@
 //   unsend/mark-read, sync polling, E2EE key registration/negotiation and
 //   token refresh, profile attributes, group invite/leave/ticket.
 //   Square RPC on /SQ1 (joined squares/chats, members, member admin
-//   update/search/approve/reject, leave, invite/join/ticket,
+//   update/search/approve/reject, leave, create/invite/join/ticket,
 //   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend),
 //   SquareBot getSquareBot on /BP1 (seed v-prefix bot in メイン雑談,
 //   NOTIFIED_ADD_BOT in the fetchMyEvents bootstrap) and channel-token
@@ -148,6 +148,8 @@ import {
  *   encryptedAccessTokenTtlSeconds: number,
  *   notificationSettings: Map<string, boolean>,
  *   ticketSeq: number,
+ *   squareSeq: number,
+ *   squareChatSeq: number,
  *   squareMemberSeq: number,
  *   joinTokens: Map<string, string>,
  *   joinTokenSeq: number,
@@ -269,6 +271,7 @@ const SQUARE_METHODS = new Set([
 	"leaveSquareChat",
 	"getInvitationTicketUrl",
 	"inviteToSquare",
+	"createSquare",
 	"joinSquare",
 	"checkJoinCode",
 	"findSquareByInvitationTicketV2",
@@ -490,6 +493,10 @@ export class LegyMock {
 			// 1:1 chat mute by peer mid (getNotificationSettings).
 			notificationSettings: new Map(),
 			ticketSeq: 1,
+			// createSquare mids start clear of the seed ranges
+			// (squares s..c8-cc, chats m..190-195, members p..190+).
+			squareSeq: 1000,
+			squareChatSeq: 1000,
 			squareMemberSeq: 400,
 			// checkJoinCode-issued joinTokens: token -> squareMid.
 			// Single-use: joinSquare consumes the token it accepts.
@@ -1717,8 +1724,8 @@ export class LegyMock {
 				[8, 1, joinMethodType],
 				[12, 2, joinMethodValue],
 			]],
-			[8, 15, 1], // adultOnly = BooleanState.OFF
-			[15, 16, [11, []]],
+			[8, 15, sq.adultOnly ?? 1], // adultOnly BooleanState (default OFF)
+			[15, 16, [11, sq.svcTags ?? []]],
 			[10, 17, sq.createdAt],
 			[2, 18, false],
 		];
@@ -1854,6 +1861,16 @@ export class LegyMock {
 		return [
 			[11, 1, sq.mid],
 			[10, 2, sq.revision ?? 1],
+		];
+	}
+
+	/** @param {MockSquareChat} chat @returns {NestedArray} */
+	#squareChatFeatureSetFields(chat) {
+		// Feature slots (fids 11/12) stay unset, like
+		// #squareFeatureSetFields: defaults apply client-side.
+		return [
+			[11, 1, chat.squareChatMid],
+			[10, 2, chat.squareChatRevision ?? 1],
 		];
 	}
 
@@ -4185,6 +4202,129 @@ export class LegyMock {
 					this.#pushSquareMemberUpdate(member);
 				}
 				return { fields: [[12, 0, []]] };
+			}
+			case "createSquare": {
+				// { 1: reqSeq, 2: square { 2: name, 3: welcomeMessage,
+				// 4: profileImageObsHash, 5: desc, 6: searchable,
+				// 7: type, 8: categoryId, 11: ableToUseInvitationTicket,
+				// 14: joinMethod { 1: type, 2: value { 1: approvalValue
+				// { 1: message }, 2: codeValue { 1: code } } },
+				// 15: adultOnly, 16: svcTags },
+				// 3: creator { 3: displayName, 4: profileImageObsHash,
+				// 5: ableToReceiveMessage, 13: selfIntroduction,
+				// 14: socialMediaAccountUrls } }
+				// -> CreateSquareResponse (fids 1-10: square, creator,
+				// authority, status, featureSet, noteStatus, squareChat,
+				// squareChatStatus, squareChatMember,
+				// squareChatFeatureSet). Materializes the Square, the
+				// creator as its ADMIN member and a SQUARE_DEFAULT chat
+				// (named after the Square) into the seed state, and
+				// pushes NOTIFIED_CREATE_SQUARE_MEMBER (15) +
+				// NOTIFIED_CREATE_SQUARE_CHAT_MEMBER (16) so list RPCs
+				// and the fetchMyEvents replay see it like a joined
+				// seed Square. A CODE joinMethod without a code gets a
+				// generated mock code (the linejs wrapper sends only
+				// the type; real-server behaviour is unverified) so
+				// checkJoinCode/joinSquare stay usable; the creator
+				// (ADMIN) sees it in the response like any admin.
+				const wireSquare = req[2] ?? {};
+				const wireCreator = req[3] ?? {};
+				const name = typeof wireSquare[2] === "string" ? wireSquare[2] : "";
+				if (!name.trim()) {
+					return this.#squareException(400, "mock: square name required");
+				}
+				const joinMethodType = wireSquare[14]?.[1] ?? 0;
+				if (![0, 1, 2].includes(joinMethodType)) {
+					return this.#squareException(
+						400,
+						`mock: invalid joinMethod type ${joinMethodType}`,
+					);
+				}
+				const now = Date.now();
+				const squareSeq = S.squareSeq++;
+				const invitationTicket = `mock-square-ticket-created-${squareSeq}`;
+				const invitationURL = `https://line.me/ti/g2/${invitationTicket}`;
+				/** @type {MockSquare} */
+				const sq = {
+					mid: `s${squareSeq.toString(16).padStart(32, "0")}`,
+					name,
+					welcomeMessage: wireSquare[3] ?? "",
+					profileImageObsHash: wireSquare[4] ?? "",
+					desc: wireSquare[5] ?? "",
+					searchable: wireSquare[6] ?? true,
+					type: wireSquare[7] ?? 1, // OPEN
+					categoryId: wireSquare[8] ?? 1,
+					invitationTicket,
+					invitationURL,
+					ableToUseInvitationTicket: wireSquare[11] ?? true,
+					revision: 1,
+					state: 0, // ALIVE
+					joinMethodType,
+					joinApprovalMessage: joinMethodType === 1
+						? wireSquare[14]?.[2]?.[1]?.[1]
+						: undefined,
+					joinCode: joinMethodType === 2
+						? (wireSquare[14]?.[2]?.[2]?.[1]
+							?? `mock-join-code-created-${squareSeq}`)
+						: undefined,
+					adultOnly: wireSquare[15] ?? 1, // BooleanState.OFF
+					svcTags: Array.isArray(wireSquare[16]) ? wireSquare[16] : [],
+					createdAt: now,
+				};
+				/** @type {MockSquareMember} */
+				const creator = {
+					squareMemberMid: `p${(S.squareMemberSeq++).toString(16).padStart(32, "0")}`,
+					squareMid: sq.mid,
+					displayName: wireCreator[3] || S.profile.displayName,
+					profileImageObsHash: wireCreator[4] ?? "",
+					role: 1, // ADMIN (the creator, whatever the wire says)
+					membershipState: 2, // JOINED
+					ableToReceiveMessage: wireCreator[5] ?? true,
+					revision: 1,
+					createdAt: now,
+					selfIntroduction: wireCreator[13],
+					socialMediaAccountUrls: Array.isArray(wireCreator[14])
+						? wireCreator[14]
+						: [],
+					userMid: SELF_MID,
+				};
+				/** @type {MockSquareChat} */
+				const chat = {
+					squareChatMid: `m${(S.squareChatSeq++).toString(16).padStart(32, "0")}`,
+					squareMid: sq.mid,
+					type: 4, // SQUARE_DEFAULT
+					name,
+					chatImageObsHash: sq.profileImageObsHash,
+					squareChatRevision: 1,
+					maxMemberCount: 5000,
+					state: 0, // ALIVE
+					memberMids: [creator.squareMemberMid],
+					invitationUrl: invitationURL,
+					createdTime: now,
+				};
+				S.squares.push(sq);
+				S.squareMembers.push(creator);
+				S.squareChats.push(chat);
+				this.#pushSquareEvent({ type: 15, squareMid: sq.mid });
+				this.#pushSquareEvent({
+					type: 16,
+					squareChatMid: chat.squareChatMid,
+					squareMid: sq.mid,
+				});
+				return {
+					fields: [[12, 0, [
+						[12, 1, this.#squareFields(sq)],
+						[12, 2, this.#squareMemberFields(creator)],
+						[12, 3, this.#squareAuthorityFields(sq.mid)],
+						[12, 4, this.#squareStatusFields(sq)],
+						[12, 5, this.#squareFeatureSetFields(sq)],
+						[12, 6, this.#noteStatusFields(sq.mid)],
+						[12, 7, this.#squareChatFields(chat)],
+						[12, 8, this.#squareChatStatusFields(chat)],
+						[12, 9, this.#squareChatMemberFields(chat, creator)],
+						[12, 10, this.#squareChatFeatureSetFields(chat)],
+					]]],
+				};
 			}
 			case "joinSquare": {
 				// { 2: squareMid, 3: member { 2: squareMid,

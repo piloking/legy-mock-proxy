@@ -57,7 +57,23 @@ test("issueLiffView consent-required surfaces LiffException", async () => {
 test("LIFF test app page + mock api profile/share", async () => {
 	const page = await fetch(`${mock.baseUrl}/liff-app/mock-liff-1`);
 	assert.equal(page.status, 200);
-	assert.match(await page.text(), /モックLIFFアプリ/);
+	const html = await page.text();
+	assert.match(html, /モックLIFFアプリ/);
+	// Scheme-navigation triggers: liff:// same/different-app and
+	// line:// open-chat creation (anchor + location.assign; the
+	// octid is the fixed dummy "mock-ref").
+	assert.match(html, /id="liff-scheme-link"/);
+	assert.match(html, /id="liff-scheme-assign"/);
+	assert.match(html, /id="liff-scheme-link-other" href="liff:\/\/app\/mock-other-liff\?/);
+	assert.match(
+		html,
+		/id="line-scheme-link" href="line:\/\/square\/createSquare\?octid=mock-ref"/,
+	);
+	assert.match(html, /id="line-scheme-assign"/);
+	assert.match(
+		html,
+		/location\.assign\("line:\/\/square\/createSquare\?octid=mock-ref"\)/,
+	);
 
 	const profile = await fetch(`${mock.baseUrl}/mock-api/v2/profile`, {
 		headers: { authorization: "Bearer mock-liff-access-mock-liff-1" },
