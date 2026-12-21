@@ -1,6 +1,8 @@
 // Chat-detail event injection (CHAT-DETAIL-EVENTS.md): Talk detail
 // operations (121/122/49 + raw membership ops) mutate state a later
-// getChats / getContacts / getNotificationSettings returns, Square
+// getChats / getContacts / getNotificationSettings returns, the pin
+// RPCs (updateChat FAVORITE_TIMESTAMP / updateContactSetting
+// CONTACT_SETTING_FAVORITE) do the same from the client side, Square
 // detail events (12/13/14/30/31) carry the new values, and the
 // request log records detail-fetch batch sizes for TTL-burst QA.
 import { after, before, test } from "node:test";
@@ -234,6 +236,93 @@ test("request log records detail-fetch batch sizes", async () => {
 	assert.deepEqual(getChats.at(-1).chatMids, [GROUP_MID]);
 	const getContacts = requests.filter((r) => r.rpc === "getContacts");
 	assert.equal(getContacts.at(-1).contactMidCount, FRIENDS.length);
+	assert.deepEqual(
+		getContacts.at(-1).contactMids,
+		FRIENDS.map((f) => f.mid),
+	);
 	const settings = requests.filter((r) => r.rpc === "getNotificationSettings");
 	assert.equal(settings.at(-1).chatMidCount, 1);
+});
+
+test("updateChat pin/unpin: favoriteTimestamp 1|0 -> real time / 0 + 121 ops", async () => {
+	const client = await login();
+	const talk = client.base.talk;
+	const rev = (await talk.sync({ revision: 0 })).fullSyncResponse.nextRevision;
+	const pin = (favoriteTimestamp) =>
+		talk.updateChat({
+			request: {
+				reqSeq: 1,
+				chat: { chatMid: GROUP_MID, favoriteTimestamp },
+				updatedAttribute: "FAVORITE_TIMESTAMP",
+			},
+		});
+	const favoriteOf = async () =>
+		Number(
+			(await talk.getChats({ chatMids: [GROUP_MID], withMembers: true }))
+				.chats[0].favoriteTimestamp,
+		);
+
+	// Pin: the client sends 1, the mock stamps the actual time.
+	const result = await pin(1);
+	// success is an empty struct; the mock encoder omits empty
+	// structs (same as markAsRead), so linejs reads undefined.
+	assert.equal(result, undefined);
+	const pinned = await favoriteOf();
+	assert.ok(pinned > 1_000_000_000_000, `real epoch ms, got ${pinned}`);
+	assert.ok(pinned <= Date.now());
+
+	// Unpin: 0 clears it.
+	await pin(0);
+	assert.equal(await favoriteOf(), 0);
+
+	const sync = await talk.sync({ revision: rev });
+	const ops = sync.operationResponse.operations.filter(
+		(o) => o.type === "UPDATE_CHAT" || o.type === 121,
+	);
+	assert.equal(ops.length, 2);
+	assert.ok(ops.every((o) => o.param1 === GROUP_MID));
+});
+
+test("updateContactSetting pin/unpin: favoriteTime + 49 ops, other flags no-op", async () => {
+	const client = await login();
+	const talk = client.base.talk;
+	const mid = FRIENDS[0].mid;
+	const rev = (await talk.sync({ revision: 0 })).fullSyncResponse.nextRevision;
+	const favoriteOf = async () =>
+		Number((await talk.getContacts({ mids: [mid] }))[0].favoriteTime);
+
+	await talk.updateContactSetting({
+		reqSeq: 1,
+		mid,
+		flag: "CONTACT_SETTING_FAVORITE",
+		value: "true",
+	});
+	const pinned = await favoriteOf();
+	assert.ok(pinned > 1_000_000_000_000, `real epoch ms, got ${pinned}`);
+	assert.ok(pinned <= Date.now());
+
+	// Other flags are accepted and change nothing (no op either,
+	// checked by the 49 count below).
+	await talk.updateContactSetting({
+		reqSeq: 2,
+		mid,
+		flag: "CONTACT_SETTING_NOTIFICATION_DISABLE",
+		value: "true",
+	});
+	assert.equal(await favoriteOf(), pinned);
+
+	await talk.updateContactSetting({
+		reqSeq: 3,
+		mid,
+		flag: "CONTACT_SETTING_FAVORITE",
+		value: "false",
+	});
+	assert.equal(await favoriteOf(), 0);
+
+	const sync = await talk.sync({ revision: rev });
+	const ops = sync.operationResponse.operations.filter(
+		(o) => o.type === "UPDATE_CONTACT" || o.type === 49,
+	);
+	assert.equal(ops.length, 2);
+	assert.ok(ops.every((o) => o.param1 === mid && o.param2 === "8"));
 });

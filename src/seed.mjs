@@ -98,7 +98,7 @@ export function seedMessages() {
 		msg(hana, SELF_MID, 0, "おはよう！モックサーバーの表示確認だよ"),
 		msg(SELF_MID, hana, 0, "おはよう。legy mock から配信されてる", { readCount: 1 }),
 		msg(hana, SELF_MID, 0, `リンク確認 https://example.com/path。line://nv/chat と line://ti/p/${ken} と line://au/q/secret`),
-		msg(hana, SELF_MID, 0, "LIFF確認 line://app/mock-liff-1 と https://liff.line.me/mock-liff-1"),
+		msg(hana, SELF_MID, 0, "LIFF確認 line://app/1656508316-k7jNojXm と https://liff.line.me/1656508316-k7jNojXm"),
 		msg(hana, SELF_MID, 0, "スタンプも送るね"),
 		msg(hana, SELF_MID, 0, undefined, {
 			contentType: 7,
@@ -124,6 +124,28 @@ export function seedMessages() {
 		msg(hana, GROUP_MID, 2, "グループトークのモックです"),
 		msg(ken, GROUP_MID, 2, "了解。E2EEメッセージも後で届くはず"),
 		msg(SELF_MID, GROUP_MID, 2, "表示確認よろしく", { readCount: 2 }),
+		// Reaction official-form QA (linejs-app v0.9.6): 8 reactions --
+		// all 6 predefined types (2 NICE, 3 LOVE x2, 4 FUN, 5 AMAZING,
+		// 6 SAD, 7 OMG) + 1 PaidReaction. Reactors: the 4 friends +
+		// official account + self + 2 unknown mids (mid("u", 901/902),
+		// not contacts / not group members). Array order is
+		// deliberately neither atMillis ascending nor descending; the
+		// latest (T0 + 148min) is the PaidReaction, so a client-side
+		// descending sort is verifiable. Placed mid-group so the
+		// group's last message and unread state stay unchanged.
+		msg(SELF_MID, GROUP_MID, 2, "リアクション8件確認用メッセージ", {
+			readCount: 3,
+			reactions: [
+				{ fromUserMid: hana, atMillis: T0 + 141 * 60000, reactionType: 3 }, // LOVE
+				{ fromUserMid: mid("u", 902), atMillis: T0 + 148 * 60000, reactionType: 0, paidReactionType: { productId: "mock-emoji-1", emojiId: "3", resourceType: 1, version: 1 } },
+				{ fromUserMid: ken, atMillis: T0 + 145 * 60000, reactionType: 3 }, // LOVE
+				{ fromUserMid: SELF_MID, atMillis: T0 + 147 * 60000, reactionType: 2 }, // NICE
+				{ fromUserMid: mid("u", 901), atMillis: T0 + 142 * 60000, reactionType: 7 }, // OMG
+				{ fromUserMid: aoi, atMillis: T0 + 146 * 60000, reactionType: 4 }, // FUN
+				{ fromUserMid: OFFICIAL_MID, atMillis: T0 + 144 * 60000, reactionType: 6 }, // SAD
+				{ fromUserMid: sho, atMillis: T0 + 143 * 60000, reactionType: 5 }, // AMAZING
+			],
+		}),
 		msg(ken, GROUP_MID, 2, "@モック 自分 メンション確認です", {
 			contentMetadata: {
 				MENTION: JSON.stringify({ MENTIONEES: [{ S: "0", E: "7", M: SELF_MID }] }),
@@ -330,9 +352,25 @@ function seedSquares() {
 		// メイン雑談 (last message unread)
 		msg(mid("p", 301), SQUARE_CHAT_MID, "スクエアのメイン雑談です。よろしく！"),
 		msg(mid("p", 302), SQUARE_CHAT_MID, "Square mock の表示確認中"),
+		// Reaction official-form QA: 8 reactions -- existing members
+		// p300-p303 + unknown p304-p307 (not added as members, so
+		// memberCount stays 4), all 6 predefined types (NICE/LOVE x2;
+		// type numbers as in the Talk group seed above). atMillis are
+		// all distinct and the array order is scrambled against
+		// atMillis descending; the latest (T0 + 137min) is unknown
+		// p307, self p300 is second latest.
 		msg(mid("p", 300), SQUARE_CHAT_MID, "既読とリアクションの確認用メッセージ", {
 			readCount: 2,
-			reactions: [{ fromUserMid: mid("p", 301), atMillis: T0 + 3600000, reactionType: 3 }],
+			reactions: [
+				{ fromUserMid: mid("p", 301), atMillis: T0 + 133 * 60000, reactionType: 3 }, // LOVE
+				{ fromUserMid: mid("p", 307), atMillis: T0 + 137 * 60000, reactionType: 7 }, // OMG
+				{ fromUserMid: mid("p", 303), atMillis: T0 + 132 * 60000, reactionType: 6 }, // SAD
+				{ fromUserMid: mid("p", 300), atMillis: T0 + 136 * 60000, reactionType: 2 }, // NICE (self)
+				{ fromUserMid: mid("p", 305), atMillis: T0 + 134 * 60000, reactionType: 5 }, // AMAZING
+				{ fromUserMid: mid("p", 302), atMillis: T0 + 135 * 60000, reactionType: 4 }, // FUN
+				{ fromUserMid: mid("p", 306), atMillis: T0 + 130 * 60000, reactionType: 2 }, // NICE
+				{ fromUserMid: mid("p", 304), atMillis: T0 + 131 * 60000, reactionType: 3 }, // LOVE
+			],
 		}),
 		msg(mid("p", 302), SQUARE_CHAT_MID, "@モック 自分 スクエアメンション確認", {
 			contentMetadata: {

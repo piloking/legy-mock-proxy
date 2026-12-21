@@ -116,7 +116,7 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	assert.equal(ownSeed.type, "SEND_MESSAGE");
 	assert.equal(eventMessage(ownSeed).from, selfMember.squareMemberMid);
 	assert.equal(eventMessage(ownSeed).readCount, 2);
-	assert.equal(eventMessage(ownSeed).reactions.length, 1);
+	assert.equal(eventMessage(ownSeed).reactions.length, 8); // reaction QA seed
 	// Walk to the very beginning: initial page, then BACKWARD anchored on
 	// the oldest fetched event's syncToken (descending pages). 127 total;
 	// the last page is short and carries no continuationToken.

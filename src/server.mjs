@@ -232,6 +232,7 @@ const SQUARE_METHODS = new Set([
 	"getSquare",
 	"getSquareChat",
 	"getSquareMember",
+	"getSquareMembers",
 	"destroyMessage",
 ]);
 const CHANNEL_METHODS = new Set(["issueChannelToken", "approveChannelAndIssueChannelToken"]);
@@ -544,8 +545,14 @@ export class LegyMock {
 			return { chatMidCount: chatMids.length, chatMids: [...chatMids] };
 		}
 		if (name === "getContacts" || name === "getContactsV2" || name === "getContactsV3") {
-			const mids = args?.[2] ?? args?.[1]?.[1] ?? [];
-			return { contactMidCount: mids.length };
+			// Mock mids only, no tokens: QA checks the argument mids
+			// themselves (u... only, never p... square members).
+			// getContactsV3 targets are structs { 1: mid, ... }.
+			const raw = args?.[2] ?? args?.[1]?.[1] ?? [];
+			const mids = (Array.isArray(raw) ? raw : []).map((m) =>
+				typeof m === "string" ? m : m?.[1],
+			);
+			return { contactMidCount: mids.length, contactMids: [...mids] };
 		}
 		if (name === "getNotificationSettings") {
 			const chatMids = args?.[1]?.[1] ?? [];
@@ -2494,6 +2501,38 @@ export class LegyMock {
 				this.#pushTalkReaction(m, SELF_MID, null);
 				return { fields: [] };
 			}
+			case "updateChat": {
+				// Pin/unpin a group/room: request { 1: reqSeq,
+				// 2: chat { 2: chatMid, 5: favoriteTimestamp },
+				// 3: updatedAttribute (32 = FAVORITE_TIMESTAMP) }.
+				// The client sends favoriteTimestamp 1|0 (APK); the
+				// real server stamps the actual time, read back on
+				// the next getChats after the UPDATE_CHAT (121) op.
+				const req = arg1;
+				const chatMid = req[2]?.[2];
+				const chat = chatMid ? this.#chatOf(chatMid) : undefined;
+				if (!chat) return { exception: [5, "mock: chat not found"] };
+				if (Number(req[3]) === 32) {
+					chat.favoriteTimestamp = Number(req[2][5]) ? Date.now() : 0;
+				}
+				this.#pushOperation({ type: 121, param1: chat.chatMid }); // UPDATE_CHAT
+				return { fields: [[12, 0, []]] }; // success: empty struct
+			}
+			case "updateContactSetting": {
+				// Pin/unpin a 1:1 contact: args { 1: reqSeq, 2: mid,
+				// 3: flag (8 = CONTACT_SETTING_FAVORITE),
+				// 4: value "true"|"false" }. Other flags are accepted
+				// as no-ops. The UPDATE_CONTACT (49) op carries
+				// param1 = mid, param2 = attribute mask ("8").
+				const mid = args?.[2];
+				if (Number(args?.[3]) === 8) {
+					const friend = S.friends.find((f) => f.mid === mid);
+					if (!friend) return { exception: [5, "mock: contact not found"] };
+					friend.favoriteTime = args[4] === "true" ? Date.now() : 0;
+					this.#pushOperation({ type: 49, param1: friend.mid, param2: "8" });
+				}
+				return { fields: [] };
+			}
 			case "sync": {
 				const req = arg1;
 				const lastRevision = Number(req[1] ?? 0);
@@ -2663,11 +2702,18 @@ export class LegyMock {
 			case "getOwnedProductSummaries": {
 				// ProductSummaryList-shaped: 1 productList, 2 offset, 3 totalSize.
 				// ProductSummary fids: 1 id, 11 name, 21 latestVersion.
-				const summaries = SHOP_PACKAGES.map((pkg) => [
+				// shopId (args fid 2): stickershop lists sticker packages,
+				// sticonshop lists LINE-emoji packages only (real server
+				// separates them; returning both for each shop made the
+				// app mark sticker packages as emoji).
+				const shopId = String(args?.[2] ?? "stickershop");
+				const summaries = SHOP_PACKAGES
+					.filter((pkg) => shopId === "sticonshop" ? pkg.sticonIds : !pkg.sticonIds)
+					.map((pkg) => [
 					[11, 1, pkg.id],
 					[11, 11, pkg.name],
-					[10, 21, 1],
-				]);
+						[10, 21, 1],
+					]);
 				return {
 					fields: [[12, 0, [
 						[15, 1, [12, summaries]],
@@ -2722,12 +2768,104 @@ export class LegyMock {
 				]]] };
 			}
 			case "createCombinationSticker": {
-				const req = args?.[1] ?? {};
-				const stickers = req[2] ?? [];
-				if (!Array.isArray(stickers) || stickers.length < 1 || stickers.length > 6) {
-					return { exception: [1, "mock: combination sticker needs 1-6 stickers"] };
+				// Real form (thrift 26.18.2): args { 2: request } --
+				// decoded args are keyed by field id (src/thrift.mjs),
+				// so the request is args[2], not args[1] (that is
+				// canCreateCombinationSticker's request fid). An empty
+				// args (the old linejs bug: arguments sent empty, the
+				// real server answered UNKNOWN) must fail here too,
+				// as must any missing/mistyped required field:
+				// request { 1: metadata, 2: stickers,
+				//   3: idOfPreviousVersionOfCombinationSticker? }
+				// metadata { 1: version i64, 2: canvasWidth double,
+				//   3: canvasHeight double, 4: stickerLayouts }
+				// stickerLayout { 1: layoutInfo { 1: width, 2: height,
+				//     3: rotation, 4: x, 5: y (all double) },
+				//   2: stickerInfo { 1: stickerId i64, 2: productId i64,
+				//     3: stickerHash?, 4: stickerOptions?,
+				//     5: stickerVersion i64 } }
+				// stickerData { 1: packageId string, 2: stickerId string,
+				//   3: version i64 }
+				/** @param {string} what @returns {RpcResult} */
+				const bad = (what) => ({
+					exception: [1, `mock: createCombinationSticker invalid request: ${what}`],
+				});
+				/** @param {any} v @returns {boolean} */
+				const isStruct = (v) => typeof v === "object" && v !== null && !Array.isArray(v) && !Buffer.isBuffer(v);
+				/** @param {any} v @returns {boolean} i64 as decoded: integer number, or bigint when unsafe */
+				const isI64 = (v) => typeof v === "bigint" || (typeof v === "number" && Number.isInteger(v));
+				/** @param {any} v @returns {boolean} */
+				const isDouble = (v) => typeof v === "number" && Number.isFinite(v);
+				/** @param {any} v @returns {boolean} */
+				const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
+
+				const req = args?.[2];
+				if (!isStruct(req)) return bad("missing request (args field 2)");
+				if (req[3] !== undefined && typeof req[3] !== "string") {
+					return bad("idOfPreviousVersionOfCombinationSticker (request.3) must be a string");
 				}
-				const id = `combination-${stickers.map((st) => String(st[2] ?? "0")).join("-")}-${Date.now() % 100000}`;
+
+				const metadata = req[1];
+				if (!isStruct(metadata)) return bad("missing metadata (request.1)");
+				if (!isI64(metadata[1])) return bad("metadata.version (metadata.1) must be i64");
+				if (!isDouble(metadata[2]) || metadata[2] <= 0) {
+					return bad("metadata.canvasWidth (metadata.2) must be a positive double");
+				}
+				if (!isDouble(metadata[3]) || metadata[3] <= 0) {
+					return bad("metadata.canvasHeight (metadata.3) must be a positive double");
+				}
+				const layouts = metadata[4];
+				if (!Array.isArray(layouts) || layouts.length < 1 || layouts.length > 6) {
+					return bad("metadata.stickerLayouts (metadata.4) must be a list of 1-6 layouts");
+				}
+				for (const [i, layout] of layouts.entries()) {
+					const at = `metadata.stickerLayouts[${i}]`;
+					if (!isStruct(layout)) return bad(`${at} must be a struct`);
+					const layoutInfo = layout[1];
+					if (!isStruct(layoutInfo)) return bad(`${at}.layoutInfo (layout.1) missing`);
+					if (!isDouble(layoutInfo[1]) || layoutInfo[1] <= 0) {
+						return bad(`${at}.layoutInfo.width must be a positive double`);
+					}
+					if (!isDouble(layoutInfo[2]) || layoutInfo[2] <= 0) {
+						return bad(`${at}.layoutInfo.height must be a positive double`);
+					}
+					for (const [fid, field] of [[3, "rotation"], [4, "x"], [5, "y"]]) {
+						if (layoutInfo[fid] !== undefined && !isDouble(layoutInfo[fid])) {
+							return bad(`${at}.layoutInfo.${field} must be a double`);
+						}
+					}
+					const stickerInfo = layout[2];
+					if (!isStruct(stickerInfo)) return bad(`${at}.stickerInfo (layout.2) missing`);
+					if (!isI64(stickerInfo[1])) return bad(`${at}.stickerInfo.stickerId must be i64`);
+					if (!isI64(stickerInfo[2])) return bad(`${at}.stickerInfo.productId must be i64`);
+					for (const [fid, field] of [[3, "stickerHash"], [4, "stickerOptions"]]) {
+						if (stickerInfo[fid] !== undefined && typeof stickerInfo[fid] !== "string") {
+							return bad(`${at}.stickerInfo.${field} must be a string`);
+						}
+					}
+					if (stickerInfo[5] !== undefined && !isI64(stickerInfo[5])) {
+						return bad(`${at}.stickerInfo.stickerVersion must be i64`);
+					}
+				}
+
+				const stickers = req[2];
+				if (!Array.isArray(stickers) || stickers.length < 1 || stickers.length > 6) {
+					return bad("stickers (request.2) must be a list of 1-6 stickers");
+				}
+				if (layouts.length !== stickers.length) {
+					return bad(
+						`metadata.stickerLayouts count (${layouts.length}) != stickers count (${stickers.length})`,
+					);
+				}
+				for (const [i, sticker] of stickers.entries()) {
+					const at = `stickers[${i}]`;
+					if (!isStruct(sticker)) return bad(`${at} must be a struct`);
+					if (!isNonEmptyString(sticker[1])) return bad(`${at}.packageId (sticker.1) must be a non-empty string`);
+					if (!isNonEmptyString(sticker[2])) return bad(`${at}.stickerId (sticker.2) must be a non-empty string`);
+					if (!isI64(sticker[3])) return bad(`${at}.version (sticker.3) must be i64`);
+				}
+
+				const id = `combination-${stickers.map((st) => st[2]).join("-")}-${Date.now() % 100000}`;
 				return { fields: [[12, 0, [[11, 1, id]]]] };
 			}
 			default:
@@ -2951,6 +3089,27 @@ export class LegyMock {
 								[12, 1, this.#squareMemberFields(member)],
 								[12, 2, [[8, 1, 1], [10, 2, 1]]], // relation NONE
 								[8, 4, 1], // contentsAttribute NONE
+							],
+						],
+					],
+				};
+			}
+			case "getSquareMembers": {
+				// GetSquareMembersRequest.mids is field 2 (list<string>);
+				// response field 1 is map<string, SquareMember>. Unknown
+				// mids are simply absent from the map.
+				const members = {};
+				for (const mid of req[2] ?? []) {
+					const member = this.#squareMemberOf(mid);
+					if (member) members[mid] = this.#squareMemberFields(member);
+				}
+				return {
+					fields: [
+						[
+							12,
+							0,
+							[
+								[13, 1, [11, 12, members]],
 							],
 						],
 					],

@@ -57,3 +57,28 @@ test("square/chat/member icon hashes and single fetches", async () => {
 	});
 	assert.equal(member.squareMember.profileImageObsHash, "mock-square-member-icon-301");
 });
+
+test("getSquareMembers returns known members by mid, omits unknown mids", async () => {
+	await fetch(mock.baseUrl + "/__mock__/reset", { method: "POST" });
+	const client = await loginWithQR(
+		{ onReceiveQRUrl: () => {}, onPincodeRequest: () => {} },
+		{
+			device: "IOSIPAD",
+			endpoint: "legy-mock-proxy.local",
+			fetch: createMockFetch(mock.baseUrl),
+			legy: { encrypted: false },
+		},
+	);
+	const sq = client.base.square;
+
+	const members = await sq.getSquareChatMembers({ squareChatMid: SQUARE_CHAT_MID });
+	const hanaMid = members.squareChatMembers[1].squareMemberMid;
+	const unknownMid = "p" + "f".repeat(32);
+
+	const res = await sq.getSquareMembers({ request: { mids: [hanaMid, unknownMid] } });
+	assert.deepEqual(Object.keys(res.members), [hanaMid]);
+	assert.equal(res.members[hanaMid].squareMemberMid, hanaMid);
+	assert.equal(res.members[hanaMid].displayName, "佐藤 花");
+	assert.equal(res.members[hanaMid].profileImageObsHash, "mock-square-member-icon-301");
+	assert.equal(res.members[unknownMid], undefined);
+});
