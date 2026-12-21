@@ -34,16 +34,47 @@ FRIENDS.push({
 });
 export const GROUP_MID = mid("c", 100);
 export const GROUP_NAME = "モック開発グループ";
+// Group invitation ticket (GroupExtra.invitationTicket, fid 3): the
+// invite link is https://line.me/R/ti/g/<ticket>. reissueChatTicket
+// replaces it (old ticket stops resolving in findChatByTicket).
+export const GROUP_INVITATION_TICKET = "mock-group-ticket-1";
+// Group self is invited to but has not joined: memberMids excludes
+// SELF, inviteeMids contains SELF. It surfaces only in
+// getAllChatMids.invitedChatMids (not memberChatMids / message
+// boxes), so acceptChatInvitation / rejectChatInvitation have a
+// seed target without changing joined-chat counts.
+export const INVITED_GROUP_MID = mid("c", 101);
+export const INVITED_GROUP_NAME = "招待中グループ（モック）";
+// Friend in neither the group nor the main Square: the invite
+// picker target for inviteIntoChat / inviteToSquare.
+export const INVITABLE_FRIEND_MID = FRIENDS[3].mid; // 田中 翔
 
 // Square (OpenChat) seed. MID prefixes follow the real shapes the adapter
 // relies on: square "s", square chat "m", square member "p" (each + 32 hex).
 export const SQUARE_MID = mid("s", 200);
 export const SQUARE2_MID = mid("s", 201);
+// Joinable Square self has not joined (no self SquareMember): it is
+// absent from getJoinedSquares / getJoinedSquareChats and the
+// fetchMyEvents bootstrap, and resolves only via its invitation
+// ticket (findSquareByInvitationTicketV2 -> joinSquare).
+export const JOINABLE_SQUARE_MID = mid("s", 202);
+export const JOINABLE_SQUARE_NAME = "モック参加可能スクエア";
 export const SQUARE_CHAT_MID = mid("m", 400);
 export const SQUARE_CHAT2_MID = mid("m", 401);
 export const SQUARE_CHAT3_MID = mid("m", 402);
+export const JOINABLE_SQUARE_CHAT_MID = mid("m", 403);
 export const SELF_SQUARE_MEMBER_MID = mid("p", 300);
 export const SELF_SQUARE2_MEMBER_MID = mid("p", 310);
+// Main-Square admin seeds (not in any SquareChat memberMids, so
+// chat memberCount stays 4): existing CO_ADMIN, two JOIN_REQUESTED
+// (approve one / reject the other), one BANNED (unban = KICK_OUT).
+export const SQUARE_CO_ADMIN_MEMBER_MID = mid("p", 301);
+export const SQUARE_PENDING_MEMBER_MID = mid("p", 320);
+export const SQUARE_PENDING2_MEMBER_MID = mid("p", 321);
+export const SQUARE_BANNED_MEMBER_MID = mid("p", 322);
+// Square invitation tickets: link form https://line.me/ti/g2/<ticket>.
+export const SQUARE_INVITATION_TICKET = "mock-square-ticket-main";
+export const JOINABLE_SQUARE_TICKET = "mock-square-ticket-joinable";
 // Square bot mid ("v" + 32 hex). Bots are not SquareMembers; the
 // seed bot speaks in メイン雑談 and its name/icon resolve only via
 // getSquareBot (/BP1).
@@ -217,7 +248,7 @@ function seedSquares() {
 	 * @param {string} userMid
 	 * @returns {import("./types.mjs").MockSquareMember}
 	 */
-	const member = (n, squareMid, displayName, role, userMid) => ({
+	const member = (n, squareMid, displayName, role, userMid, extra = {}) => ({
 		squareMemberMid: mid("p", n),
 		squareMid,
 		displayName,
@@ -231,6 +262,7 @@ function seedSquares() {
 		revision: 1,
 		createdAt: T0,
 		userMid,
+		...extra,
 	});
 	const squareMembers = [
 		member(300, SQUARE_MID, "モック 自分", 1, SELF_MID),
@@ -240,6 +272,25 @@ function seedSquares() {
 		member(310, SQUARE2_MID, "モック 自分", 10, SELF_MID),
 		member(311, SQUARE2_MID, sho.displayName, 1, sho.mid),
 		member(312, SQUARE2_MID, aoi.displayName, 10, aoi.mid),
+		// Admin seeds in the main Square. membershipState 1 =
+		// JOIN_REQUESTED (approval pending, joinMessage set),
+		// 6 = BANNED. userMids are non-friend dummies.
+		member(320, SQUARE_MID, "承認待ち 太郎", 10, mid("u", 910), {
+			membershipState: 1,
+			joinMessage: "参加希望です（モック）",
+			createdAt: T0 + 3600000,
+		}),
+		member(321, SQUARE_MID, "承認待ち 花子", 10, mid("u", 911), {
+			membershipState: 1,
+			joinMessage: "よろしくお願いします（モック）",
+			createdAt: T0 + 7200000,
+		}),
+		member(322, SQUARE_MID, "再参加禁止 次郎", 10, mid("u", 912), {
+			membershipState: 6, // BANNED
+		}),
+		// Joinable Square members (no self member until joinSquare).
+		member(330, JOINABLE_SQUARE_MID, sho.displayName, 1, sho.mid),
+		member(331, JOINABLE_SQUARE_MID, hana.displayName, 10, hana.mid),
 	];
 	// One bot in メイン雑談. profileImageObsHash is a dummy hash like
 	// the square/member icons: clients map it to
@@ -269,6 +320,9 @@ function seedSquares() {
 			searchable: true,
 			type: 1, // OPEN
 			categoryId: 1,
+			invitationTicket: SQUARE_INVITATION_TICKET,
+			invitationURL: `https://line.me/ti/g2/${SQUARE_INVITATION_TICKET}`,
+			ableToUseInvitationTicket: true,
 			revision: 1,
 			state: 0, // ALIVE
 			createdAt: T0,
@@ -282,6 +336,25 @@ function seedSquares() {
 			searchable: true,
 			type: 1,
 			categoryId: 2,
+			invitationTicket: "mock-square-ticket-hobby",
+			invitationURL: "https://line.me/ti/g2/mock-square-ticket-hobby",
+			ableToUseInvitationTicket: true,
+			revision: 1,
+			state: 0,
+			createdAt: T0,
+		},
+		{
+			mid: JOINABLE_SQUARE_MID,
+			name: JOINABLE_SQUARE_NAME,
+			profileImageObsHash: "mock-square-icon-3",
+			welcomeMessage: "参加可能スクエアへようこそ",
+			desc: "招待リンクから参加できるモックスクエア",
+			searchable: true,
+			type: 1,
+			categoryId: 1,
+			invitationTicket: JOINABLE_SQUARE_TICKET,
+			invitationURL: `https://line.me/ti/g2/${JOINABLE_SQUARE_TICKET}`,
+			ableToUseInvitationTicket: true,
 			revision: 1,
 			state: 0,
 			createdAt: T0,
@@ -298,6 +371,7 @@ function seedSquares() {
 			maxMemberCount: 5000,
 			state: 0, // ALIVE
 			memberMids: [mid("p", 300), mid("p", 301), mid("p", 302), mid("p", 303)],
+			invitationUrl: `https://line.me/ti/g2/${SQUARE_INVITATION_TICKET}`,
 			createdTime: T0,
 		},
 		{
@@ -321,6 +395,20 @@ function seedSquares() {
 			maxMemberCount: 5000,
 			state: 0,
 			memberMids: [mid("p", 310), mid("p", 311), mid("p", 312)],
+			invitationUrl: "https://line.me/ti/g2/mock-square-ticket-hobby",
+			createdTime: T0,
+		},
+		{
+			squareChatMid: JOINABLE_SQUARE_CHAT_MID,
+			squareMid: JOINABLE_SQUARE_MID,
+			type: 4, // SQUARE_DEFAULT
+			name: "参加可能雑談",
+			chatImageObsHash: "mock-square-chat-icon-3",
+			squareChatRevision: 1,
+			maxMemberCount: 5000,
+			state: 0,
+			memberMids: [mid("p", 330), mid("p", 331)],
+			invitationUrl: `https://line.me/ti/g2/${JOINABLE_SQUARE_TICKET}`,
 			createdTime: T0,
 		},
 	];
@@ -569,6 +657,19 @@ export function seedState() {
 			type: 0, // GROUP
 			chatName: GROUP_NAME,
 			memberMids: [SELF_MID, FRIENDS[0].mid, FRIENDS[1].mid, FRIENDS[2].mid],
+			inviteeMids: [],
+			invitationTicket: GROUP_INVITATION_TICKET,
+			creator: SELF_MID,
+			createdTime: T0,
+		},
+		{
+			chatMid: INVITED_GROUP_MID,
+			type: 0, // GROUP (self invited, not joined)
+			chatName: INVITED_GROUP_NAME,
+			memberMids: [FRIENDS[0].mid, FRIENDS[1].mid],
+			inviteeMids: [SELF_MID],
+			invitationTicket: "mock-group-ticket-invited",
+			creator: FRIENDS[0].mid,
 			createdTime: T0,
 		},
 	];
@@ -582,6 +683,7 @@ export function seedState() {
 			displayName: "モック 自分",
 			statusMessage: "legy-mock-proxy の自分",
 			regionCode: "JP",
+			picturePath: "/mock/profile/self.jpg",
 			email: "mock@example.invalid",
 			phone: "+81-90-0000-0000",
 		},

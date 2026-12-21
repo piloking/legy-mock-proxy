@@ -5,7 +5,9 @@
 // - Answers Thrift RPC (compact protocol 4, binary protocol 3) for QR and
 //   email login, profile, friends, chats, message history, send/react/
 //   unsend/mark-read, sync polling, E2EE key registration/negotiation and
-//   token refresh. Square RPC on /SQ1 (joined squares/chats, members,
+//   token refresh, profile attributes, group invite/leave/ticket.
+//   Square RPC on /SQ1 (joined squares/chats, members, member admin
+//   update/search/approve/reject, leave, invite/join/ticket,
 //   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend),
 //   SquareBot getSquareBot on /BP1 (seed v-prefix bot in メイン雑談,
 //   NOTIFIED_ADD_BOT in the fetchMyEvents bootstrap) and channel-token
@@ -141,6 +143,8 @@ import {
  *   encryptedAccessTokenIssueCount: number,
  *   encryptedAccessTokenTtlSeconds: number,
  *   notificationSettings: Map<string, boolean>,
+ *   ticketSeq: number,
+ *   squareMemberSeq: number,
  * }} MockState
  */
 
@@ -234,6 +238,20 @@ const SQUARE_METHODS = new Set([
 	"getSquareMember",
 	"getSquareMembers",
 	"destroyMessage",
+	"updateSquareMember",
+	"updateSquareMembers",
+	"searchSquareMembers",
+	"approveSquareMembers",
+	"rejectSquareMembers",
+	"leaveSquare",
+	"leaveSquareChat",
+	"getInvitationTicketUrl",
+	"inviteToSquare",
+	"joinSquare",
+	"findSquareByInvitationTicketV2",
+	"findSquareByInvitationTicket",
+	"getSquareAuthority",
+	"getSquareEmid",
 ]);
 const CHANNEL_METHODS = new Set(["issueChannelToken", "approveChannelAndIssueChannelToken"]);
 // SquareBotService (/BP1): getSquareBot only.
@@ -419,15 +437,19 @@ export class LegyMock {
 			encryptedAccessTokenTtlSeconds: DEFAULT_ENCRYPTED_ACCESS_TOKEN_TTL_SECONDS,
 			// 1:1 chat mute by peer mid (getNotificationSettings).
 			notificationSettings: new Map(),
+			ticketSeq: 1,
+			squareMemberSeq: 400,
 		};
-		for (const sq of seed.squares) {
+		// Bootstrap only for Squares/chats self has joined: the
+		// joinable seed Square must not reconstruct as joined.
+		for (const sq of this.#joinedSquares()) {
 			this.#pushSquareEvent({
 				type: 15, // NOTIFIED_CREATE_SQUARE_MEMBER
 				squareMid: sq.mid,
 				createdTime: Number(sq.createdAt),
 			});
 		}
-		for (const chat of seed.squareChats) {
+		for (const chat of this.#joinedSquareChats()) {
 			this.#pushSquareEvent({
 				type: 16, // NOTIFIED_CREATE_SQUARE_CHAT_MEMBER
 				squareChatMid: chat.squareChatMid,
@@ -553,6 +575,12 @@ export class LegyMock {
 				typeof m === "string" ? m : m?.[1],
 			);
 			return { contactMidCount: mids.length, contactMids: [...mids] };
+		}
+		if (name === "sendMessage") {
+			// contentMetadata keys only (CSSTKID form QA); values are
+			// sticker ids, but keys suffice and avoid logging bodies.
+			const meta = args?.[2]?.[18] ?? {};
+			return { contentMetadataKeys: Object.keys(meta) };
 		}
 		if (name === "getNotificationSettings") {
 			const chatMids = args?.[1]?.[1] ?? [];
@@ -1264,10 +1292,13 @@ export class LegyMock {
 			[11, 11, p.email],
 			[11, 12, p.regionCode],
 			[11, 20, p.displayName],
+			[11, 21, p.phoneticName],
 			[11, 24, p.statusMessage],
-			[2, 31, true],
-			[2, 32, false],
-			[11, 33, "/mock/profile/self.jpg"],
+			[2, 31, p.allowSearchByUserid ?? true],
+			[2, 32, p.allowSearchByEmail ?? false],
+			// Cleared by PICTURE delete; replaced by OBS talk/p upload.
+			[11, 33, p.picturePath],
+			[13, 36, [11, 11, p.statusMessageMeta]],
 		];
 	}
 
@@ -1344,9 +1375,15 @@ export class LegyMock {
 							12,
 							1,
 							[
-								[11, 1, SELF_MID],
+								[11, 1, c.creator ?? SELF_MID],
+								[2, 2, false], // preventedJoinByTicket
+								[11, 3, c.invitationTicket],
 								[13, 4, [11, 10, Object.fromEntries(c.memberMids.map((m) => [m, 1766000000000]))]],
 								[13, 5, [11, 10, Object.fromEntries((c.inviteeMids ?? []).map((m) => [m, 1766000000000]))]],
+								[2, 6, false],
+								[2, 7, false],
+								[2, 8, false],
+								[2, 9, false],
 							],
 						],
 					]
@@ -1391,11 +1428,19 @@ export class LegyMock {
 			[2, 6, sq.searchable ?? true],
 			[8, 7, sq.type ?? 1], // SquareType.OPEN
 			[8, 8, sq.categoryId ?? 1],
+			[11, 9, sq.invitationURL],
 			[10, 10, sq.revision ?? 1],
-			[2, 11, true],
+			[2, 11, sq.ableToUseInvitationTicket ?? true],
 			[8, 12, sq.state ?? 0], // SquareState.ALIVE
 			[15, 13, [8, []]],
-			[12, 14, [[8, 1, 0]]], // joinMethod.type = NONE
+			// joinMethod { 1: type (0 NONE / 1 APPROVAL / 2 CODE),
+			// 2: value { 1: approvalValue { 1: message } } }
+			[12, 14, [
+				[8, 1, sq.joinMethodType ?? 0],
+				[12, 2, sq.joinApprovalMessage
+					? [[12, 1, [[11, 1, sq.joinApprovalMessage]]]]
+					: undefined],
+			]],
 			[8, 15, 1], // adultOnly = BooleanState.OFF
 			[15, 16, [11, []]],
 			[10, 17, sq.createdAt],
@@ -1415,8 +1460,10 @@ export class LegyMock {
 			[8, 8, m.role ?? 10], // MEMBER
 			[10, 9, m.revision ?? 1],
 			[12, 10, [[10, 1, 0], [2, 2, true]]], // preference
+			[11, 11, m.joinMessage],
 			[10, 12, m.createdAt],
-			[15, 14, [11, []]],
+			[11, 13, m.selfIntroduction],
+			[15, 14, [11, m.socialMediaAccountUrls ?? []]],
 		];
 	}
 
@@ -1447,6 +1494,7 @@ export class LegyMock {
 			[10, 6, c.squareChatRevision ?? 1],
 			[8, 7, c.maxMemberCount ?? 5000],
 			[8, 8, c.state ?? 0], // ALIVE
+			[11, 9, c.invitationUrl],
 			[
 				12,
 				10,
@@ -1460,14 +1508,15 @@ export class LegyMock {
 		];
 	}
 
-	/** @param {MockSquareChat} chat @returns {NestedArray} */
-	#squareChatMemberFields(chat) {
-		const self = this.#selfSquareMember(chat.squareMid);
+	/** @param {MockSquareChat} chat @param {MockSquareMember} [member] @returns {NestedArray} */
+	#squareChatMemberFields(chat, member) {
+		const self = member ?? this.#selfSquareMember(chat.squareMid);
 		return [
 			[11, 1, self?.squareMemberMid],
 			[11, 2, chat.squareChatMid],
 			[10, 3, 1],
-			[8, 4, 1], // SquareChatMembershipState.JOINED
+			// SquareChatMembershipState JOINED=1 / LEFT=2
+			[8, 4, self && chat.memberMids.includes(self.squareMemberMid) ? 1 : 2],
 			[2, 5, chat.notificationForMessage ?? true],
 			[2, 6, true],
 		];
@@ -1493,10 +1542,51 @@ export class LegyMock {
 
 	/** @param {MockSquare} sq @returns {NestedArray} */
 	#squareStatusFields(sq) {
+		// SquareStatus { 1: memberCount (JOINED only: pending/banned
+		// admin seeds must not inflate it), 2: joinRequestCount,
+		// 3: lastJoinRequestAt, 4: openChatCount }
+		const members = this.state.squareMembers.filter((m) => m.squareMid === sq.mid);
+		const pending = members.filter((m) => (m.membershipState ?? 2) === 1);
 		return [
-			[8, 1, this.state.squareMembers.filter((m) => m.squareMid === sq.mid).length],
-			[8, 2, 0],
+			[8, 1, members.filter((m) => (m.membershipState ?? 2) === 2).length],
+			[8, 2, pending.length],
+			[10, 3, pending.length ? Math.max(...pending.map((m) => Number(m.createdAt ?? 0))) : undefined],
 			[8, 4, this.state.squareChats.filter((c) => c.squareMid === sq.mid).length],
+		];
+	}
+
+	/** Squares self is a JOINED member of (joinable seed excluded).
+	 * @returns {MockSquare[]} */
+	#joinedSquares() {
+		return this.state.squares.filter(
+			(sq) => (this.#selfSquareMember(sq.mid)?.membershipState ?? 0) === 2,
+		);
+	}
+
+	/** SquareChats self has joined (chat memberMids carries self).
+	 * @returns {MockSquareChat[]} */
+	#joinedSquareChats() {
+		return this.state.squareChats.filter((chat) => {
+			const self = this.#selfSquareMember(chat.squareMid);
+			return self && (self.membershipState ?? 2) === 2
+				&& chat.memberMids.includes(self.squareMemberMid);
+		});
+	}
+
+	/** @param {MockSquare} sq @returns {NestedArray} */
+	#squareFeatureSetFields(sq) {
+		return [
+			[11, 1, sq.mid],
+			[10, 2, sq.revision ?? 1],
+		];
+	}
+
+	/** @param {MockSquareChat} chat @returns {NestedArray} */
+	#squareChatStatusWithoutMessageFields(chat) {
+		return [
+			[8, 1, this.#squareChatMemberCount(chat)],
+			[8, 2, this.#squareUnreadCount(chat.squareChatMid)],
+			[11, 3, chat.markedAsReadMessageId],
 		];
 	}
 
@@ -1529,15 +1619,7 @@ export class LegyMock {
 		return [
 			[12, 3, last ? this.#squareMessageFields(last) : undefined],
 			[11, 4, last ? this.#senderDisplayName(last.from) : undefined],
-			[
-				12,
-				5,
-				[
-					[8, 1, this.#squareChatMemberCount(chat)],
-					[8, 2, this.#squareUnreadCount(chat.squareChatMid)],
-					[11, 3, chat.markedAsReadMessageId],
-				],
-			],
+			[12, 5, this.#squareChatStatusWithoutMessageFields(chat)],
 		];
 	}
 
@@ -1859,6 +1941,57 @@ export class LegyMock {
 				];
 				break;
 			}
+			case 2: { // NOTIFIED_JOIN_SQUARE_CHAT -> payload fid 3
+				const member = ev.squareMember
+					?? (ev.squareMemberMid ? this.#squareMemberOf(ev.squareMemberMid) : undefined);
+				payload = [[12, 3, [
+					[11, 1, ev.squareChatMid],
+					[12, 2, member ? this.#squareMemberFields(member) : undefined],
+				]]];
+				break;
+			}
+			case 4: { // NOTIFIED_LEAVE_SQUARE_CHAT -> payload fid 5
+				const member = ev.squareMember
+					?? (ev.squareMemberMid ? this.#squareMemberOf(ev.squareMemberMid) : undefined);
+				payload = [[12, 5, [
+					[11, 1, ev.squareChatMid],
+					[11, 2, ev.squareMemberMid ?? member?.squareMemberMid],
+					[2, 3, ev.sayGoodbye ?? false],
+					[12, 4, member ? this.#squareMemberFields(member) : undefined],
+				]]];
+				break;
+			}
+			case 11: { // NOTIFIED_UPDATE_SQUARE_MEMBER -> payload fid 10
+				const member = ev.squareMember
+					?? (ev.squareMemberMid ? this.#squareMemberOf(ev.squareMemberMid) : undefined);
+				payload = [[12, 10, [
+					[11, 1, ev.squareMid ?? member?.squareMid],
+					[11, 2, ev.squareMemberMid ?? member?.squareMemberMid],
+					[12, 3, member ? this.#squareMemberFields(member) : undefined],
+				]]];
+				break;
+			}
+			case 21: { // NOTIFICATION_JOIN_REQUEST -> payload fid 22
+				const sq = this.#squareOf(ev.squareMid);
+				payload = [[12, 22, [
+					[11, 1, ev.squareMid],
+					[11, 2, sq?.name],
+					[11, 3, ev.requestMemberName],
+					[11, 4, ev.squareMember?.profileImageObsHash],
+				]]];
+				break;
+			}
+			case 23: // NOTIFICATION_PROMOTED_COADMIN -> fid 24
+			case 24: // NOTIFICATION_PROMOTED_ADMIN -> fid 25
+			case 25: { // NOTIFICATION_DEMOTED_MEMBER -> fid 26
+				const sq = this.#squareOf(ev.squareMid);
+				payload = [[12, ev.type + 1, [
+					[11, 1, ev.squareMid],
+					[11, 2, sq?.name],
+					[11, 3, sq?.profileImageObsHash],
+				]]];
+				break;
+			}
 			default:
 				payload = [];
 		}
@@ -1869,6 +2002,17 @@ export class LegyMock {
 			[11, 5, ev.syncToken ?? `mock-sq-sync-${ev.seq}`],
 			[8, 6, 1], // eventStatus = NORMAL
 		];
+	}
+
+	/** Push NOTIFIED_UPDATE_SQUARE_MEMBER (11) with a member snapshot.
+	 * @param {MockSquareMember} member @returns {void} */
+	#pushSquareMemberUpdate(member) {
+		this.#pushSquareEvent({
+			type: 11,
+			squareMid: member.squareMid,
+			squareMemberMid: member.squareMemberMid,
+			squareMember: { ...member },
+		});
 	}
 
 	/** @param {number} code SquareErrorCode @param {string} reason @returns {RpcResult} */
@@ -2292,7 +2436,20 @@ export class LegyMock {
 					],
 				};
 			case "getConfigurations":
-				return { fields: [[12, 0, [[10, 1, 1], [13, 2, [11, 11, {}]]]]] };
+				// Configurations { 1: revision, 2: configMap }. The
+				// left-members LIFF scheme is server-delivered config
+				// (APK has no fallback); mock value is a dummy LIFF URL
+				// so clients can build <scheme>?to=leftSquareMember&
+				// squareEmid=... against the mock.
+				return {
+					fields: [[12, 0, [
+						[10, 1, 1],
+						[13, 2, [11, 11, {
+							"function.square.left_square_members_webview.scheme":
+								"https://liff.line.me/mock-left-members",
+						}]],
+					]]],
+				};
 			case "getAllContactIds":
 				return { fields: [[15, 0, [11, S.friends.map((f) => f.mid)]]] };
 			case "getBlockedContactIds":
@@ -2321,19 +2478,24 @@ export class LegyMock {
 				}
 				return { fields: [[12, 0, [[13, 1, [11, 12, contacts]]]]] };
 			}
-			case "getAllChatMids":
+			case "getAllChatMids": {
+				// { 1: memberChatMids, 2: invitedChatMids }: the
+				// invited-group seed (self in inviteeMids, not
+				// memberMids) goes to fid 2 only.
+				const member = S.chats.filter(
+					(c) => c.type !== 0 || c.memberMids.includes(SELF_MID),
+				);
+				const invited = S.chats.filter(
+					(c) => c.type === 0 && !c.memberMids.includes(SELF_MID)
+						&& (c.inviteeMids ?? []).includes(SELF_MID),
+				);
 				return {
-					fields: [
-						[
-							12,
-							0,
-							[
-								[14, 1, [11, S.chats.map((c) => c.chatMid)]],
-								[14, 2, [11, []]],
-							],
-						],
-					],
+					fields: [[12, 0, [
+						[14, 1, [11, member.map((c) => c.chatMid)]],
+						[14, 2, [11, invited.map((c) => c.chatMid)]],
+					]]],
 				};
+			}
 			case "getChats": {
 				const chatMids = arg1[1] ?? S.chats.map((c) => c.chatMid);
 				const chats = chatMids
@@ -2358,7 +2520,9 @@ export class LegyMock {
 				const req = args?.[2] ?? {};
 				const limit = req[4] ?? 100;
 				const lastPerBox = req[6] ?? 1;
-				const boxes = S.chats.slice(0, limit).map((c) => {
+				const boxes = S.chats
+					.filter((c) => c.type !== 0 || c.memberMids.includes(SELF_MID))
+					.slice(0, limit).map((c) => {
 					const msgs = this.#messagesIn(c.chatMid);
 					const last = msgs[msgs.length - 1];
 					const unread = msgs.filter((m) => m.from !== SELF_MID && !m.readBySelf).length;
@@ -2532,6 +2696,126 @@ export class LegyMock {
 					this.#pushOperation({ type: 49, param1: friend.mid, param2: "8" });
 				}
 				return { fields: [] };
+			}
+			case "updateProfileAttributes": {
+				// args { 1: reqSeq, 2: request { 1: profileAttributes
+				// map<ProfileAttribute, ProfileContent{1:value,2:meta}> } }
+				// Partial update: only the sent attributes change.
+				const attrs = args?.[2]?.[1] ?? {};
+				const profile = S.profile;
+				for (const [key, content] of Object.entries(attrs)) {
+					const value = content?.[1];
+					switch (Number(key)) {
+						case 1: profile.email = value; break; // EMAIL
+						case 2: profile.displayName = value; break; // DISPLAY_NAME
+						case 4: profile.phoneticName = value; break; // PHONETIC_NAME
+						case 8: profile.picturePath = value ?? undefined; break; // PICTURE (null = delete)
+						case 16: // STATUS_MESSAGE (+ decoration meta)
+							profile.statusMessage = value ?? "";
+							profile.statusMessageMeta = content?.[2];
+							break;
+						case 32: profile.allowSearchByUserid = value === "true"; break;
+						case 64: profile.allowSearchByEmail = value === "true"; break;
+						default: break; // MUSIC/AVATAR/etc: accepted, not modelled
+					}
+				}
+				return { fields: [] }; // void: result carries only TalkException
+			}
+			case "inviteIntoChat":
+			case "cancelChatInvitation":
+			case "acceptChatInvitation":
+			case "rejectChatInvitation":
+			case "deleteSelfFromChat":
+			case "deleteOtherFromChat":
+			case "acceptChatInvitationByTicket": {
+				// Request structs (arg1): { 1: reqSeq, 2: chatMid,
+				// 3: targetUserMids (invite/cancel/deleteOther) |
+				// ticketId (acceptByTicket) }.
+				const req = arg1;
+				const chat = this.#chatOf(req[2]);
+				if (!chat || chat.type !== 0) {
+					return { exception: [5, "mock: group chat not found"] };
+				}
+				chat.inviteeMids = chat.inviteeMids ?? [];
+				const targets = Array.isArray(req[3]) ? req[3] : [];
+				/** @param {number} type @param {string} [param3] @returns {RpcResult} */
+				const done = (type, param3) => {
+					this.#pushOperation({
+						type,
+						param1: chat.chatMid,
+						param2: SELF_MID,
+						param3,
+					});
+					return { fields: [[12, 0, []]] }; // empty success struct
+				};
+				switch (name) {
+					case "inviteIntoChat":
+						for (const mid of targets) {
+							if (!chat.memberMids.includes(mid)
+								&& !chat.inviteeMids.includes(mid)) {
+								chat.inviteeMids.push(mid);
+							}
+						}
+						return done(123, targets.join("\x1e")); // INVITE_INTO_CHAT
+					case "cancelChatInvitation":
+						chat.inviteeMids = chat.inviteeMids.filter(
+							(m) => !targets.includes(m),
+						);
+						return done(125, targets.join("\x1e")); // CANCEL_CHAT_INVITATION
+					case "acceptChatInvitation":
+						if (!chat.inviteeMids.includes(SELF_MID)) {
+							return { exception: [108, "mock: NOT_AN_INVITEE"] };
+						}
+						chat.inviteeMids = chat.inviteeMids.filter((m) => m !== SELF_MID);
+						if (!chat.memberMids.includes(SELF_MID)) chat.memberMids.push(SELF_MID);
+						return done(129); // ACCEPT_CHAT_INVITATION
+					case "rejectChatInvitation":
+						if (!chat.inviteeMids.includes(SELF_MID)) {
+							return { exception: [108, "mock: NOT_AN_INVITEE"] };
+						}
+						chat.inviteeMids = chat.inviteeMids.filter((m) => m !== SELF_MID);
+						return done(131); // REJECT_CHAT_INVITATION
+					case "deleteSelfFromChat":
+						if (!chat.memberMids.includes(SELF_MID)) {
+							return { exception: [10, "mock: NOT_A_MEMBER"] };
+						}
+						chat.memberMids = chat.memberMids.filter((m) => m !== SELF_MID);
+						return done(127); // DELETE_SELF_FROM_CHAT
+					case "deleteOtherFromChat":
+						chat.memberMids = chat.memberMids.filter(
+							(m) => !targets.includes(m),
+						);
+						chat.inviteeMids = chat.inviteeMids.filter(
+							(m) => !targets.includes(m),
+						);
+						return done(132, targets.join("\x1e")); // DELETE_OTHER_FROM_CHAT
+					default: // acceptChatInvitationByTicket
+						if (!chat.invitationTicket || req[3] !== chat.invitationTicket) {
+							return { exception: [73, "mock: PREVENTED_JOIN_BY_TICKET"] };
+						}
+						chat.inviteeMids = chat.inviteeMids.filter((m) => m !== SELF_MID);
+						if (!chat.memberMids.includes(SELF_MID)) chat.memberMids.push(SELF_MID);
+						return done(129);
+				}
+			}
+			case "reissueChatTicket": {
+				// { 1: reqSeq, 2: groupMid } -> { 1: ticketId }.
+				// The old ticket stops resolving (findChatByTicket).
+				const chat = this.#chatOf(arg1[2]);
+				if (!chat || chat.type !== 0) {
+					return { exception: [5, "mock: group chat not found"] };
+				}
+				chat.invitationTicket = `mock-group-ticket-${++S.ticketSeq}`;
+				return { fields: [[12, 0, [[11, 1, chat.invitationTicket]]]] };
+			}
+			case "findChatByTicket": {
+				// { 1: ticketId } -> { 1: chat } (join preview).
+				const chat = S.chats.find(
+					(c) => c.type === 0 && c.invitationTicket
+						&& c.invitationTicket === arg1[1],
+				);
+				if (!chat) return { exception: [5, "mock: ticket not found"] };
+				return { fields: [[12, 0, [[12, 1, this.#chatFields(chat)]]]] };
 			}
 			case "sync": {
 				const req = arg1;
@@ -2957,13 +3241,65 @@ export class LegyMock {
 		}));
 	}
 
+	/**
+	 * Apply updateSquareMember(s) attrs to a stored member. Only
+	 * fields named in updatedAttrs change (the official client sends
+	 * a full copy / minimal object and relies on this). A
+	 * membershipState leaving JOINED also drops the member from the
+	 * Square's chats.
+	 * @param {MockSquareMember} member @param {number[]} attrs
+	 * @param {ThriftStruct} wire SquareMember struct by fid
+	 * @returns {void}
+	 */
+	#applySquareMemberAttrs(member, attrs, wire) {
+		const prevRole = member.role ?? 10;
+		for (const attr of attrs) {
+			switch (Number(attr)) {
+				case 1: member.displayName = wire[3] ?? member.displayName; break;
+				case 2: member.profileImageObsHash = wire[4] ?? ""; break;
+				case 3: member.ableToReceiveMessage = wire[5] ?? true; break;
+				case 5: member.membershipState = wire[7] ?? member.membershipState; break;
+				case 6: member.role = wire[8] ?? member.role; break;
+				case 8: member.selfIntroduction = wire[13]; break;
+				case 9: member.socialMediaAccountUrls = wire[14] ?? []; break;
+				default: break; // PREFERENCE etc: accepted, not modelled
+			}
+		}
+		member.revision = Number(member.revision ?? 1) + 1;
+		if ((member.membershipState ?? 2) !== 2) {
+			for (const chat of this.state.squareChats) {
+				if (chat.squareMid === member.squareMid) {
+					chat.memberMids = chat.memberMids.filter(
+						(m) => m !== member.squareMemberMid,
+					);
+				}
+			}
+		}
+		this.#pushSquareMemberUpdate(member);
+		if (member.userMid === SELF_MID && (member.role ?? 10) !== prevRole) {
+			// Notification payloads go to the promoted/demoted member.
+			this.#pushSquareEvent({
+				type: member.role === 2 ? 23 : member.role === 1 ? 24 : 25,
+				squareMid: member.squareMid,
+				squareMemberMid: member.squareMemberMid,
+			});
+		}
+	}
+
+	/** Default (SQUARE_DEFAULT) chat of a Square, else its first chat.
+	 * @param {string} squareMid @returns {MockSquareChat | undefined} */
+	#defaultSquareChat(squareMid) {
+		const chats = this.state.squareChats.filter((c) => c.squareMid === squareMid);
+		return chats.find((c) => c.type === 4) ?? chats[0];
+	}
+
 	/** @param {string} path @param {string} name @param {ThriftStruct} args @param {any} arg1 @returns {RpcResult} */
 	#squareRpc(path, name, args, arg1) {
 		const S = this.state;
 		const req = arg1 ?? {};
 		switch (name) {
 			case "getJoinedSquares": {
-				const { slice, continuationToken } = this.#page(S.squares, req[2], req[3]);
+				const { slice, continuationToken } = this.#page(this.#joinedSquares(), req[2], req[3]);
 				const members = {};
 				const authorities = {};
 				const statuses = {};
@@ -2993,7 +3329,7 @@ export class LegyMock {
 				};
 			}
 			case "getJoinedSquareChats": {
-				const { slice, continuationToken } = this.#page(S.squareChats, req[2], req[3]);
+				const { slice, continuationToken } = this.#page(this.#joinedSquareChats(), req[2], req[3]);
 				const chatMembers = {};
 				const statuses = {};
 				for (const chat of slice) {
@@ -3053,6 +3389,7 @@ export class LegyMock {
 								[12, 2, self ? this.#squareMemberFields(self) : undefined],
 								[12, 3, this.#squareAuthorityFields(sq.mid)],
 								[12, 4, this.#squareStatusFields(sq)],
+								[12, 5, this.#squareFeatureSetFields(sq)],
 								[12, 6, this.#noteStatusFields(sq.mid)],
 							],
 						],
@@ -3328,6 +3665,352 @@ export class LegyMock {
 							[[12, 1, this.#squareMessageFields(removed, 4)]],
 						],
 					],
+				};
+			}
+			case "updateSquareMember": {
+				// { 2: updatedAttrs, 3: updatedPreferenceAttrs,
+				// 4: squareMember } -> { 1: updatedAttrs,
+				// 2: squareMember, 3: updatedPreferenceAttrs }
+				const attrs = req[2] ?? [];
+				const wire = req[4] ?? {};
+				const member = this.#squareMemberOf(wire[1]);
+				if (!member) return this.#squareException(404, "mock: square member not found");
+				this.#applySquareMemberAttrs(member, attrs, wire);
+				return {
+					fields: [[12, 0, [
+						[14, 1, [8, attrs]],
+						[12, 2, this.#squareMemberFields(member)],
+						[14, 3, [8, req[3] ?? []]],
+					]]],
+				};
+			}
+			case "updateSquareMembers": {
+				// { 2: updatedAttrs, 3: members } -> { 1: updatedAttrs,
+				// 2: editor, 3: members map<mid, SquareMember> }
+				// Official co-admin grant sends minimal members
+				// (empty displayName etc.) with attrs=[ROLE] only.
+				const attrs = req[2] ?? [];
+				const updated = {};
+				let editor;
+				for (const wire of req[3] ?? []) {
+					const member = this.#squareMemberOf(wire[1]);
+					if (!member) return this.#squareException(404, "mock: square member not found");
+					this.#applySquareMemberAttrs(member, attrs, wire);
+					updated[member.squareMemberMid] = this.#squareMemberFields(member);
+					editor = editor ?? this.#selfSquareMember(member.squareMid);
+				}
+				return {
+					fields: [[12, 0, [
+						[14, 1, [8, attrs]],
+						[12, 2, editor ? this.#squareMemberFields(editor) : undefined],
+						[13, 3, [11, 12, updated]],
+					]]],
+				};
+			}
+			case "searchSquareMembers": {
+				// { 2: squareMid, 3: searchOption { 1: membershipState,
+				// 2: memberRoles, 3: displayName, 6: chatMidToExcludeMembers,
+				// 7: includingMe, 9: includingMeOnlyMatch },
+				// 4: continuationToken, 5: limit }
+				// -> { 1: members, 2: revision, 3: continuationToken,
+				// 4: totalCount }
+				const sq = this.#squareOf(req[2]);
+				if (!sq) return this.#squareException(404, "mock: square not found");
+				const option = req[3] ?? {};
+				const excludeChat = option[6] ? this.#squareChatOf(option[6]) : undefined;
+				let members = S.squareMembers.filter((m) => m.squareMid === sq.mid);
+				if (option[1] !== undefined) {
+					members = members.filter((m) => (m.membershipState ?? 2) === option[1]);
+				}
+				if (Array.isArray(option[2]) && option[2].length) {
+					members = members.filter((m) => option[2].includes(m.role ?? 10));
+				}
+				if (option[3]) {
+					members = members.filter((m) => m.displayName.includes(option[3]));
+				}
+				if (excludeChat) {
+					members = members.filter(
+						(m) => !excludeChat.memberMids.includes(m.squareMemberMid),
+					);
+				}
+				if (option[9]) {
+					members = members.filter((m) => m.userMid === SELF_MID);
+				} else if (option[7] === false) {
+					members = members.filter((m) => m.userMid !== SELF_MID);
+				}
+				members = [...members].sort(
+					(a, b) => Number(a.createdAt ?? 0) - Number(b.createdAt ?? 0)
+						|| a.squareMemberMid.localeCompare(b.squareMemberMid),
+				);
+				const { slice, continuationToken } = this.#page(
+					members, req[4], req[5] ?? 200,
+				);
+				return {
+					fields: [[12, 0, [
+						[15, 1, [12, slice.map((m) => this.#squareMemberFields(m))]],
+						[10, 2, sq.revision ?? 1],
+						[11, 3, continuationToken],
+						[8, 4, members.length],
+					]]],
+				};
+			}
+			case "approveSquareMembers":
+			case "rejectSquareMembers": {
+				// { 2: squareMid, 3: requestedMemberMids } ->
+				// { 1: approved/rejectedMembers, 2: status }
+				const sq = this.#squareOf(req[2]);
+				if (!sq) return this.#squareException(404, "mock: square not found");
+				const approve = name === "approveSquareMembers";
+				const changed = [];
+				for (const mid of req[3] ?? []) {
+					const member = this.#squareMemberOf(mid);
+					if (!member || member.squareMid !== sq.mid
+						|| (member.membershipState ?? 2) !== 1) continue;
+					member.membershipState = approve ? 2 : 3; // JOINED / REJECTED
+					member.revision = Number(member.revision ?? 1) + 1;
+					if (approve) {
+						const chat = this.#defaultSquareChat(sq.mid);
+						if (chat && !chat.memberMids.includes(member.squareMemberMid)) {
+							chat.memberMids.push(member.squareMemberMid);
+						}
+					}
+					this.#pushSquareMemberUpdate(member);
+					changed.push(member);
+				}
+				this.#pushSquareEvent({ type: 9, squareMid: sq.mid }); // status
+				return {
+					fields: [[12, 0, [
+						[15, 1, [12, changed.map((m) => this.#squareMemberFields(m))]],
+						[12, 2, this.#squareStatusFields(sq)],
+					]]],
+				};
+			}
+			case "leaveSquare": {
+				// { 2: squareMid } -> {} ; self becomes LEFT and drops
+				// out of every chat of the Square.
+				const sq = this.#squareOf(req[2]);
+				if (!sq) return this.#squareException(404, "mock: square not found");
+				const self = this.#selfSquareMember(sq.mid);
+				if (!self || (self.membershipState ?? 2) !== 2) {
+					return this.#squareException(403, "mock: not a joined member");
+				}
+				for (const chat of S.squareChats.filter((c) => c.squareMid === sq.mid)) {
+					if (!chat.memberMids.includes(self.squareMemberMid)) continue;
+					chat.memberMids = chat.memberMids.filter(
+						(m) => m !== self.squareMemberMid,
+					);
+					this.#pushSquareEvent({
+						type: 4, // NOTIFIED_LEAVE_SQUARE_CHAT
+						squareChatMid: chat.squareChatMid,
+						squareMid: sq.mid,
+						squareMemberMid: self.squareMemberMid,
+						squareMember: { ...self, membershipState: 4 },
+						sayGoodbye: false,
+					});
+				}
+				self.membershipState = 4; // LEFT
+				self.revision = Number(self.revision ?? 1) + 1;
+				this.#pushSquareMemberUpdate(self);
+				return { fields: [[12, 0, []]] };
+			}
+			case "leaveSquareChat": {
+				// { 2: squareChatMid, 3: sayGoodbye,
+				// 4: squareChatMemberRevision } -> {}
+				const chat = this.#squareChatOf(req[2]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				const self = this.#selfSquareMember(chat.squareMid);
+				if (!self || !chat.memberMids.includes(self.squareMemberMid)) {
+					return this.#squareException(403, "mock: not a chat member");
+				}
+				chat.memberMids = chat.memberMids.filter(
+					(m) => m !== self.squareMemberMid,
+				);
+				this.#pushSquareEvent({
+					type: 4, // NOTIFIED_LEAVE_SQUARE_CHAT
+					squareChatMid: chat.squareChatMid,
+					squareMid: chat.squareMid,
+					squareMemberMid: self.squareMemberMid,
+					squareMember: { ...self },
+					sayGoodbye: req[3] ?? false,
+				});
+				return { fields: [[12, 0, []]] };
+			}
+			case "getInvitationTicketUrl": {
+				// { 2: mid } -> { 1: invitationURL }. mid may be the
+				// Square mid or a SquareChat mid (unit unconfirmed on
+				// the real server); both resolve in the mock.
+				const sq = this.#squareOf(req[2]);
+				const chat = sq ? undefined : this.#squareChatOf(req[2]);
+				const url = sq?.invitationURL ?? chat?.invitationUrl
+					?? (chat ? this.#squareOf(chat.squareMid)?.invitationURL : undefined);
+				if (!url) return this.#squareException(404, "mock: invitation ticket not found");
+				return { fields: [[12, 0, [[11, 1, url]]]] };
+			}
+			case "inviteToSquare": {
+				// { 2: squareMid, 3: invitees (user mids),
+				// 4: squareChatMid } -> {}. Mock semantics: an invited
+				// friend becomes a JOIN_REQUESTED member (joinMessage
+				// marks the invitation) so the approve/reject flow can
+				// complete them into the Square in single-user QA.
+				const sq = this.#squareOf(req[2]);
+				if (!sq) return this.#squareException(404, "mock: square not found");
+				for (const userMid of req[3] ?? []) {
+					const existing = S.squareMembers.find(
+						(m) => m.squareMid === sq.mid && m.userMid === userMid,
+					);
+					if (existing) {
+						if ([3, 4, 5].includes(existing.membershipState ?? 2)) {
+							existing.membershipState = 1;
+							existing.joinMessage = "招待中（モック）";
+							existing.revision = Number(existing.revision ?? 1) + 1;
+							this.#pushSquareMemberUpdate(existing);
+						}
+						continue;
+					}
+					const friend = S.friends.find((f) => f.mid === userMid);
+					const member = {
+						squareMemberMid: `p${(S.squareMemberSeq++).toString(16).padStart(32, "0")}`,
+						squareMid: sq.mid,
+						displayName: friend?.displayName ?? "招待中ユーザー",
+						profileImageObsHash: "",
+						role: 10,
+						membershipState: 1, // JOIN_REQUESTED
+						ableToReceiveMessage: true,
+						revision: 1,
+						joinMessage: "招待中（モック）",
+						createdAt: Date.now(),
+						userMid,
+					};
+					S.squareMembers.push(member);
+					this.#pushSquareMemberUpdate(member);
+				}
+				return { fields: [[12, 0, []]] };
+			}
+			case "joinSquare": {
+				// { 2: squareMid, 3: member { 2: squareMid,
+				// 3: displayName }, 4: squareChatMid,
+				// 5: joinValue { 1: approvalValue { 1: message } },
+				// 6: claimAdult } -> JoinSquareResponse (fids 1-9).
+				// APPROVAL joinMethod lands in JOIN_REQUESTED, else JOINED.
+				const sq = this.#squareOf(req[2] ?? req[3]?.[2]);
+				if (!sq) return this.#squareException(404, "mock: square not found");
+				let self = this.#selfSquareMember(sq.mid);
+				if (self && (self.membershipState ?? 2) === 6) {
+					return this.#squareException(403, "mock: BANNED member cannot join");
+				}
+				const approval = (sq.joinMethodType ?? 0) === 1;
+				if (!self) {
+					self = {
+						squareMemberMid: `p${(S.squareMemberSeq++).toString(16).padStart(32, "0")}`,
+						squareMid: sq.mid,
+						displayName: req[3]?.[3] ?? S.profile.displayName,
+						profileImageObsHash: req[3]?.[4] ?? "",
+						role: 10,
+						membershipState: approval ? 1 : 2,
+						ableToReceiveMessage: true,
+						revision: 1,
+						joinMessage: req[5]?.[1]?.[1],
+						createdAt: Date.now(),
+						userMid: SELF_MID,
+					};
+					S.squareMembers.push(self);
+				} else if ((self.membershipState ?? 2) !== 2) {
+					self.membershipState = approval ? 1 : 2;
+					if (req[3]?.[3]) self.displayName = req[3][3];
+					self.joinMessage = req[5]?.[1]?.[1] ?? self.joinMessage;
+					self.revision = Number(self.revision ?? 1) + 1;
+				}
+				const chat = (req[4] ? this.#squareChatOf(req[4]) : undefined)
+					?? this.#defaultSquareChat(sq.mid);
+				const joined = (self.membershipState ?? 2) === 2;
+				if (joined && chat && !chat.memberMids.includes(self.squareMemberMid)) {
+					chat.memberMids.push(self.squareMemberMid);
+				}
+				if (joined) {
+					this.#pushSquareEvent({ type: 15, squareMid: sq.mid });
+					if (chat) {
+						this.#pushSquareEvent({
+							type: 16,
+							squareChatMid: chat.squareChatMid,
+							squareMid: sq.mid,
+						});
+						this.#pushSquareEvent({
+							type: 2, // NOTIFIED_JOIN_SQUARE_CHAT
+							squareChatMid: chat.squareChatMid,
+							squareMid: sq.mid,
+							squareMemberMid: self.squareMemberMid,
+							squareMember: { ...self },
+						});
+					}
+				} else {
+					this.#pushSquareEvent({
+						type: 21, // NOTIFICATION_JOIN_REQUEST
+						squareMid: sq.mid,
+						squareMemberMid: self.squareMemberMid,
+						squareMember: { ...self },
+						requestMemberName: self.displayName,
+					});
+				}
+				return {
+					fields: [[12, 0, [
+						[12, 1, this.#squareFields(sq)],
+						[12, 2, this.#squareAuthorityFields(sq.mid)],
+						[12, 3, this.#squareStatusFields(sq)],
+						[12, 4, this.#squareMemberFields(self)],
+						[12, 5, this.#squareFeatureSetFields(sq)],
+						[12, 6, this.#noteStatusFields(sq.mid)],
+						[12, 7, chat ? this.#squareChatFields(chat) : undefined],
+						[12, 8, chat ? this.#squareChatStatusFields(chat) : undefined],
+						[12, 9, chat && joined
+							? this.#squareChatMemberFields(chat, self)
+							: undefined],
+					]]],
+				};
+			}
+			case "findSquareByInvitationTicketV2":
+			case "findSquareByInvitationTicket": {
+				// V2 { 1: invitationTicket }, V1 { 2: invitationTicket }.
+				// Response fids 1-8 (+10 freeTrialEligible on V2);
+				// V2 chatStatus is WithoutMessage, V1 is full status.
+				const ticket = name.endsWith("V2") ? req[1] : (req[2] ?? req[1]);
+				const sq = S.squares.find(
+					(x) => x.invitationTicket && x.invitationTicket === ticket,
+				);
+				if (!sq) return this.#squareException(404, "mock: invitation ticket not found");
+				const chat = this.#defaultSquareChat(sq.mid);
+				const self = this.#selfSquareMember(sq.mid);
+				return {
+					fields: [[12, 0, [
+						[12, 1, this.#squareFields(sq)],
+						[12, 2, self ? this.#squareMemberFields(self) : undefined],
+						[12, 3, this.#squareAuthorityFields(sq.mid)],
+						[12, 4, this.#squareStatusFields(sq)],
+						[12, 5, this.#squareFeatureSetFields(sq)],
+						[12, 6, this.#noteStatusFields(sq.mid)],
+						[12, 7, chat ? this.#squareChatFields(chat) : undefined],
+						[12, 8, chat
+							? (name.endsWith("V2")
+								? this.#squareChatStatusWithoutMessageFields(chat)
+								: this.#squareChatStatusFields(chat))
+							: undefined],
+						[2, 10, false], // freeTrialEligible (V2)
+					]]],
+				};
+			}
+			case "getSquareAuthority": {
+				// { 1: squareMid } -> { 1: authority }
+				const sq = this.#squareOf(req[1] ?? req[2]);
+				if (!sq) return this.#squareException(404, "mock: square not found");
+				return {
+					fields: [[12, 0, [[12, 1, this.#squareAuthorityFields(sq.mid)]]]],
+				};
+			}
+			case "getSquareEmid": {
+				// { 1: squareMid } -> { 1: squareEmid } (LIFF query value)
+				const sq = this.#squareOf(req[1] ?? req[2]);
+				if (!sq) return this.#squareException(404, "mock: square not found");
+				return {
+					fields: [[12, 0, [[11, 1, `mock-square-emid-${sq.mid.slice(-8)}`]]]],
 				};
 			}
 			default:
@@ -3747,6 +4430,8 @@ export class LegyMock {
 	 * - POST /r/{talk,g2}/m/reqseq (X-Obs-Params tomid/type/name):
 	 *   plain media; the server creates the message (Square / Talk).
 	 * - POST /r/talk/m/<messageId>: attach to a reserved message (room).
+	 * - POST /r/talk/p/<mid> / /r/g2/member/<squareMemberMid>:
+	 *   profile image; hash reflected into profile / square member.
 	 * - POST /r/talk/{emi,emv,ema,emf}/<tempId>: E2EE ciphertext object;
 	 *   the message itself arrives later via sendMessage chunks.
 	 * - .../<oid>__ud-preview and .../<oid>__ud-hash sidecars: stored
@@ -3789,6 +4474,34 @@ export class LegyMock {
 				albumId: headerValue(req.headers["x-line-album"]),
 				chatId: headerValue(req.headers["x-line-mid"]),
 			});
+			return send(200, "", { "x-obs-oid": oid, "x-obs-hash": hash });
+		}
+		if (tail && ((parts[1] === "talk" && (parts[2] === "p" || parts[2] === "vp"))
+			|| (parts[1] === "g2" && parts[2] === "member"))) {
+			// Profile image upload: POST /r/talk/p/<mid> (Square:
+			// /r/g2/member/<squareMemberMid>). The upload itself is
+			// the commit (no follow-up RPC): reflect the hash into
+			// the seed profile / square member so getProfile /
+			// getSquareMember read it back. oid echoes the mid.
+			oid = decodeURIComponent(tail);
+			this.state.obsObjects.set(oid, {
+				data: body,
+				contentType: obsContentType(params, headerValue(req.headers["content-type"])),
+				params,
+				path,
+			});
+			const hash = createHash("sha256").update(body).digest("hex");
+			if (parts[1] === "talk" && parts[2] === "p") {
+				this.state.profile.picturePath = `/${hash}`;
+			} else if (parts[1] === "g2") {
+				const member = this.#squareMemberOf(oid);
+				if (member) {
+					member.profileImageObsHash = hash;
+					member.revision = Number(member.revision ?? 1) + 1;
+					this.#pushSquareMemberUpdate(member);
+				}
+			}
+			this.#log({ obsUpload: path, oid, size: body.length, type: params.type, auth: auth.kind });
 			return send(200, "", { "x-obs-oid": oid, "x-obs-hash": hash });
 		}
 		if (sidecar) {

@@ -36,17 +36,30 @@ test("shop: owned packages + product detail (real ProductDetail shape)", async (
 	const client = await login();
 	const shop = new ShopService(client.base);
 	const summaries = await shop.getOwnedProductSummaries({
-		shopId: "sticker",
+		shopId: "stickershop",
 		offset: 0,
 		limit: 100,
 		locale: { language: "ja", country: "JP" },
 	});
 	// Result struct is absent from linejs-types' thrift def, so fields
 	// arrive numeric-keyed (productList=1; summary id=1, name=11).
+	// Shops are separated like the real server: stickershop lists
+	// sticker packages only, sticonshop lists LINE-emoji only.
 	const list = summaries.productList ?? summaries[1];
-	assert.equal(list.length, 3);
+	assert.equal(list.length, 2);
 	const ids = list.map((s) => String(s.id ?? s[1]));
-	assert.deepEqual(ids, ["1", "2", "mock-emoji-1"]);
+	assert.deepEqual(ids, ["1", "2"]);
+	const emojiSummaries = await shop.getOwnedProductSummaries({
+		shopId: "sticonshop",
+		offset: 0,
+		limit: 100,
+		locale: { language: "ja", country: "JP" },
+	});
+	const emojiList = emojiSummaries.productList ?? emojiSummaries[1];
+	assert.deepEqual(
+		emojiList.map((s) => String(s.id ?? s[1])),
+		["mock-emoji-1"],
+	);
 
 	const product = await shop.getProductByVersion({
 		shopId: "sticker",

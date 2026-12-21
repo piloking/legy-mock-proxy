@@ -188,12 +188,36 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   `getJoinedSquareChats` を呼ばない）、
   `sendMessage` / `markAsRead` / `reactToMessage` / `unsendMessage`
   （+ `getSquare` / `getSquareChat` / `getSquareMember` /
-  `destroyMessage`）。seedは Square 2件（`s...`）、SquareChat 3件
+  `destroyMessage`）。seedは参加中Square 2件（`s...`）+ 招待ticket
+  から参加できる未参加Square 1件、SquareChat 参加中3件+未参加1件
   （`m...`、未読・既読数・リアクション付き履歴）、メンバーは自分含め
   `p...` の squareMemberMid。送信・既読・リアクション（MUTATE_MESSAGE）・
   取り消し（NOTIFIED_DESTROY_MESSAGE）は状態とイベントログに反映され、
   `fetchMyEvents` / `fetchSquareChatEvents` で新着として取れる。
   例外は SquareException 形式（404 NOT_FOUND 等）。
+- プロフィール/グループ/Square管理（v0.5.15）: Talk `/S4`
+  `updateProfileAttributes`（部分更新。PICTURE削除含む）+
+  OBS `POST /r/talk/p/<mid>`（アイコン、`getProfile.picturePath`へ反映）、
+  グループ `inviteIntoChat` / `cancelChatInvitation` /
+  `acceptChatInvitation` / `rejectChatInvitation` /
+  `deleteSelfFromChat` / `deleteOtherFromChat` /
+  `reissueChatTicket`（旧ticket無効化）/ `findChatByTicket` /
+  `acceptChatInvitationByTicket`（seed: 参加中グループに
+  `invitationTicket`、招待中グループは `getAllChatMids.invitedChatMids`
+  のみに出る）。Square `/SQ1` `updateSquareMember` /
+  `updateSquareMembers`（`updatedAttrs` のみ適用。表示名・
+  MEMBERSHIP_STATEでのBAN/解除・ROLEでの共同管理者指定/解除）/
+  `searchSquareMembers`（state/roles絞り込み・continuationToken・
+  totalCount）/ `approveSquareMembers` / `rejectSquareMembers` /
+  `leaveSquare` / `leaveSquareChat` / `getInvitationTicketUrl` /
+  `inviteToSquare`（招待者は JOIN_REQUESTED になり承認で参加）/
+  `joinSquare` / `findSquareByInvitationTicketV2` /
+  `getSquareAuthority` / `getSquareEmid` + OBS
+  `POST /r/g2/member/<squareMemberMid>`（Square内アイコン）。
+  seedに JOIN_REQUESTED 2人・BANNED 1人・CO_ADMIN 1人
+  （参加中memberCountには数えない）。`getConfigurations` の
+  configMap に `function.square.left_square_members_webview.scheme`
+  （mock LIFF URL）を含む。
 - SquareBot RPC `/BP1`: `getSquareBot`（`{botMid}` →
   `{squareBot:{botMid,active,displayName,profileImageObsHash,
   iconType,lastModifiedAt,expiredIn}}`）。seed bot 1体

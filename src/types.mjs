@@ -78,7 +78,11 @@
 
 /**
  * @typedef {Pick<import("@evex-dev/linejs-types").Profile,
- *   "mid"|"userid"|"displayName"|"statusMessage"|"regionCode"|"email"|"phone">} MockProfile
+ *   "mid"|"userid"|"displayName"|"statusMessage"|"regionCode"|"email"|"phone"> & {
+ *   picturePath?: string, phoneticName?: string,
+ *   statusMessageMeta?: Record<string, string>,
+ *   allowSearchByUserid?: boolean, allowSearchByEmail?: boolean,
+ * }} MockProfile
  */
 
 /**
@@ -101,6 +105,8 @@
  * @property {string} chatName
  * @property {string[]} memberMids
  * @property {string[]} [inviteeMids] invited, not yet joined
+ * @property {string} [invitationTicket] GroupExtra.invitationTicket
+ * @property {string} [creator] GroupExtra.creator
  * @property {number} createdTime
  * @property {boolean} [notificationDisabled] group/room mute
  * @property {number} [favoriteTimestamp] pin timestamp (0/absent = not pinned)
@@ -121,8 +127,10 @@
  */
 
 /**
- * @typedef {Omit<Partial<import("@evex-dev/linejs-types").Square>, "type" | "state"> & {
+ * @typedef {Omit<Partial<import("@evex-dev/linejs-types").Square>, "type" | "state" | "joinMethod"> & {
  *   mid: string, name: string, type?: number, state?: number,
+ *   invitationTicket?: string, joinMethodType?: number,
+ *   joinApprovalMessage?: string,
  * }} MockSquare
  */
 
@@ -183,6 +191,10 @@
  * @property {string} [reactorName] for NOTIFICATION_MESSAGE_REACTION (47)
  * @property {number} [reactionType] MessageReactionType numeric, for (47)
  * @property {string} [messageText] for NOTIFICATION_MESSAGE_REACTION (47)
+ * @property {string} [squareMemberMid] for NOTIFIED_UPDATE_SQUARE_MEMBER (11) / NOTIFIED_LEAVE_SQUARE_CHAT (4)
+ * @property {MockSquareMember} [squareMember] snapshot for (11) / (4)
+ * @property {boolean} [sayGoodbye] for NOTIFIED_LEAVE_SQUARE_CHAT (4)
+ * @property {string} [requestMemberName] for NOTIFICATION_JOIN_REQUEST (21)
  */
 
 /**
