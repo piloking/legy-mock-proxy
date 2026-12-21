@@ -460,17 +460,18 @@ function readBinaryStruct(r) {
  * @param {NestedArray} fields
  * @param {string} name
  * @param {number} [protocol]
+ * @param {number} [mtype] thrift message type (1 call, 2 reply, 3 exception)
  * @returns {Buffer}
  */
-export function writeMessage(fields, name, protocol = 4) {
+export function writeMessage(fields, name, protocol = 4, mtype = 1) {
 	const w = new Writer();
 	const nameBuf = Buffer.from(name, "utf8");
 	if (protocol === 4) {
-		w.bytes([0x82, 0x21, 0x00, nameBuf.length]);
+		w.bytes([0x82, (mtype << 5) | 0x01, 0x00, nameBuf.length]);
 		w.bytes(nameBuf);
 		writeCompactStruct(w, fields);
 	} else {
-		w.bytes([0x80, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, nameBuf.length]);
+		w.bytes([0x80, 0x01, 0x00, mtype, 0x00, 0x00, 0x00, nameBuf.length]);
 		w.bytes(nameBuf);
 		w.bytes([0x00, 0x00, 0x00, 0x00]);
 		writeBinaryStruct(w, fields);

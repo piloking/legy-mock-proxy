@@ -39,6 +39,7 @@
  * @property {NestedArray} [fields]
  * @property {[number, string]} [exception] [code, reason]
  * @property {NestedArray} [exceptionFields]
+ * @property {[string, number]} [appException] TApplicationException [message, type]
  */
 
 /**

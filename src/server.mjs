@@ -2548,6 +2548,15 @@ export class LegyMock {
 		}
 		const req = arg1 ?? {};
 		const liffId = String(req[1] ?? "mock-liff");
+		// LiffContext union must carry exactly one slot: 1 none
+		// (empty struct), 2 chat, 3 squareChat. An empty union
+		// (writer omitted the empty none struct) is a protocol
+		// error on the real server; mirror that here.
+		const context = req[2] ?? {};
+		const contextSlots = [1, 2, 3].filter((fid) => context[fid] !== undefined);
+		if (contextSlots.length !== 1) {
+			return { appException: ["Unrecognized type 0", 7] };
+		}
 		if (liffId === "mock-consent-required") {
 			// LiffException { 1: code=3 CONSENT_REQUIRED, 2: message,
 			// 3: payload { 3: consentRequired { 1: channelId, 2: consentUrl } } }
@@ -4579,10 +4588,12 @@ export class LegyMock {
 		const result = await this.#dispatchRpc(path, parsed.name, parsed.data, authToken, ctx);
 		if (result.aborted) return; // client disconnected while held
 		/** @type {NestedArray} */
-		const fields = result.exception
-			? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
-			: result.fields;
-		return send(200, writeMessage(fields, parsed.name, parsed.protocol), {
+		const fields = result.appException
+			? [[11, 1, result.appException[0]], [8, 2, result.appException[1]]]
+			: result.exception
+				? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
+				: result.fields;
+		return send(200, writeMessage(fields, parsed.name, parsed.protocol, result.appException ? 3 : 1), {
 			"content-type": "application/x-thrift",
 		});
 	}
@@ -4613,10 +4624,12 @@ export class LegyMock {
 		);
 		if (result.aborted) return; // client disconnected while held
 		/** @type {NestedArray} */
-		const fields = result.exception
-			? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
-			: result.fields;
-		const responseBody = writeMessage(fields, parsed.name, parsed.protocol);
+		const fields = result.appException
+			? [[11, 1, result.appException[0]], [8, 2, result.appException[1]]]
+			: result.exception
+				? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
+				: result.fields;
+		const responseBody = writeMessage(fields, parsed.name, parsed.protocol, result.appException ? 3 : 1);
 		return send(
 			200,
 			encryptLegyResponse({ aesKey: decrypted.aesKey, status: 200, body: responseBody }),

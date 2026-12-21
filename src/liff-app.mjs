@@ -13,6 +13,7 @@ export const LIFF_APP_HTML = `<!doctype html>
 <body>
 <h1>モックLIFFアプリ</h1>
 <p id="status">init</p>
+<p id="storage"></p>
 <p id="profile"></p>
 <p id="result"></p>
 <button id="btn-profile" type="button">getProfile</button>
@@ -24,12 +25,37 @@ export const LIFF_APP_HTML = `<!doctype html>
 const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
 const accessToken = hash.get("access_token");
 const featureToken = hash.get("feature_token");
+// isInClient equivalent (LIFF-SDK.md §7): UA判定のみ。
+const isInClient = /Line\\/\\d+\\.\\d+\\.\\d+ LIFF/.test(navigator.userAgent) ||
+  (/Line\\/\\d+\\.\\d+\\.\\d+/.test(navigator.userAgent) && Boolean(accessToken));
 const statusEl = document.getElementById("status");
 const profileEl = document.getElementById("profile");
 const resultEl = document.getElementById("result");
 statusEl.textContent = accessToken
   ? "in-client (access_tokenあり) features=" + (window._liff ? window._liff.features.join(",") : "no-bridge")
   : "external (access_tokenなし)";
+document.getElementById("result").textContent =
+  "isInClient=" + isInClient +
+  " featureToken=" + (featureToken ? "あり" : "なし") +
+  " ua=" + navigator.userAgent;
+// Storage probe: real LIFF pages/SDK touch localStorage etc. at
+// init. Inside a sandbox iframe without allow-same-origin (opaque
+// origin) every access throws SecurityError and the page JS dies;
+// the host overlay iframe carries allow-same-origin, so this must
+// read "storage: ok" there.
+try {
+  localStorage.setItem("mock-liff-probe", "1");
+  sessionStorage.setItem("mock-liff-probe", "1");
+  document.cookie = "mock-liff-probe=1";
+  const ok = localStorage.getItem("mock-liff-probe") === "1" &&
+    sessionStorage.getItem("mock-liff-probe") === "1" &&
+    document.cookie.includes("mock-liff-probe=1");
+  document.getElementById("storage").textContent =
+    ok ? "storage: ok" : "storage: mismatch";
+} catch (e) {
+  document.getElementById("storage").textContent =
+    "storage: error " + e.name + ": " + e.message;
+}
 let seq = 0;
 function bridgeCall(apiName, params) {
   return new Promise((resolve) => {
