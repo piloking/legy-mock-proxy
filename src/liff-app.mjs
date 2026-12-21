@@ -7,11 +7,16 @@
 // - closeWindow / openWindow / iap via the window._liff bridge
 //   (postMessage(apiName, featureToken, callbackId, paramsJSON),
 //   answer arrives as a same-named event with detail={callbackId,...}),
-// - liff://app/<own liffId>?feature_token=...&foo=bar&baz=qux
-//   self-relaunch navigation (SquareMain-style restart), as both an
-//   anchor (#liff-scheme-link) and a location.assign button
-//   (#liff-scheme-assign). The feature_token value here is a dummy
-//   ("mock-carried-feature"); never put a real one in this page.
+// - liff://app/<liffId>?feature_token=...&foo=bar&baz=qux
+//   navigation. Per APK behaviour the host ignores a navigation
+//   addressed to the app already on screen (no re-issue, no
+//   restart) and only transitions for a different liffId, carrying
+//   every query parameter over. Same-app variants: anchor
+//   (#liff-scheme-link, own liffId) and location.assign button
+//   (#liff-scheme-assign). Different-app variant: anchor
+//   (#liff-scheme-link-other, liffId "mock-other-liff"). The
+//   feature_token value here is a dummy ("mock-carried-feature");
+//   never put a real one in this page.
 // Results are rendered as text so QA can assert them.
 export const LIFF_APP_HTML = `<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>モックLIFF</title></head>
@@ -26,8 +31,9 @@ export const LIFF_APP_HTML = `<!doctype html>
 <button id="btn-iap" type="button">iap</button>
 <button id="btn-open" type="button">openWindow</button>
 <button id="btn-close" type="button">closeWindow</button>
-<a id="liff-scheme-link" href="#">liff://再起動</a>
-<button id="liff-scheme-assign" type="button">liff://assign再起動</button>
+<a id="liff-scheme-link" href="#">liff://同一アプリ（無視される）</a>
+<button id="liff-scheme-assign" type="button">liff://assign同一アプリ（無視される）</button>
+<a id="liff-scheme-link-other" href="liff://app/mock-other-liff?feature_token=mock-carried-feature&foo=bar&baz=qux">liff://別アプリへ遷移</a>
 <script>
 const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
 const accessToken = hash.get("access_token");
