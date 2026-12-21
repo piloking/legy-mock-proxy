@@ -96,7 +96,8 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 50,
 	});
-	// 120 history + 6 seed messages (incl. OBS image); limit 50 returns the latest page.
+	// 120 history + 7 seed messages (incl. OBS image and the bot
+	// message); limit 50 returns the latest page.
 	assert.equal(hist.events.length, 50);
 	assert.ok(hist.syncToken);
 	assert.ok(hist.continuationToken);
@@ -106,8 +107,9 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	}
 	const histTexts = hist.events.map((ev) => eventMessage(ev).text);
 	assert.equal(histTexts[histTexts.length - 1], "未読のスクエアメッセージです");
-	assert.equal(histTexts[histTexts.length - 2], undefined); // OBS image seed
-	assert.match(histTexts[histTexts.length - 3], /スクエアメンション確認/);
+	assert.equal(histTexts[histTexts.length - 2], "Botからのお知らせです（モック）");
+	assert.equal(histTexts[histTexts.length - 3], undefined); // OBS image seed
+	assert.match(histTexts[histTexts.length - 4], /スクエアメンション確認/);
 	const ownSeed = hist.events.find(
 		(ev) => eventMessage(ev).text === "既読とリアクションの確認用メッセージ",
 	);
@@ -116,7 +118,7 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	assert.equal(eventMessage(ownSeed).readCount, 2);
 	assert.equal(eventMessage(ownSeed).reactions.length, 1);
 	// Walk to the very beginning: initial page, then BACKWARD anchored on
-	// the oldest fetched event's syncToken (descending pages). 126 total;
+	// the oldest fetched event's syncToken (descending pages). 127 total;
 	// the last page is short and carries no continuationToken.
 	{
 		const seen = new Set();
@@ -146,7 +148,7 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 			const ids = page.events.map((ev) => BigInt(eventMessage(ev).id));
 			assert.deepEqual(ids, [...ids].sort((a, b) => (a > b ? -1 : 1)));
 		}
-		assert.equal(seen.size, 126);
+		assert.equal(seen.size, 127);
 		// One more BACKWARD from the oldest message: empty page.
 		const tail = await sq.fetchSquareChatEvents({
 			squareChatMid: SQUARE_CHAT_MID,
@@ -167,10 +169,11 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 		direction: "BACKWARD",
 		syncToken: page1.events[0].syncToken,
 	});
-	// Older page, descending.
+	// Older page, descending (page1 is [bot, unread], so this is the
+	// OBS image then the mention).
 	assert.deepEqual(
 		page2.events.map((ev) => eventMessage(ev).text),
-		["@モック 自分 スクエアメンション確認", "既読とリアクションの確認用メッセージ"],
+		[undefined, "@モック 自分 スクエアメンション確認"],
 	);
 
 	// fetchMyEvents bootstrap: token-less call replays create events so

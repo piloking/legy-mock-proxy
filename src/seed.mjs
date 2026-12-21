@@ -31,6 +31,11 @@ export const SQUARE_CHAT2_MID = mid("m", 401);
 export const SQUARE_CHAT3_MID = mid("m", 402);
 export const SELF_SQUARE_MEMBER_MID = mid("p", 300);
 export const SELF_SQUARE2_MEMBER_MID = mid("p", 310);
+// Square bot mid ("v" + 32 hex). Bots are not SquareMembers; the
+// seed bot speaks in メイン雑談 and its name/icon resolve only via
+// getSquareBot (/BP1).
+export const SQUARE_BOT_MID = mid("v", 500);
+export const SQUARE_BOT_NAME = "お知らせBot（モック）";
 
 const T0 = 1766000000000; // fixed base time for seed messages
 
@@ -154,10 +159,12 @@ export function seedMessages() {
 
 // contentType / toType: square chat messages use toType 4 (SQUARE_CHAT) and
 // `from` is the sender's squareMemberMid ("p..."), not the user mid.
+// Bot messages carry the bot mid ("v...") in `from` instead.
 /**
  * @returns {{ squares: import("./types.mjs").MockSquare[],
  *   squareChats: import("./types.mjs").MockSquareChat[],
  *   squareMembers: import("./types.mjs").MockSquareMember[],
+ *   squareBots: import("./types.mjs").MockSquareBot[],
  *   squareMessages: MockMessage[] }}
  */
 function seedSquares() {
@@ -191,6 +198,24 @@ function seedSquares() {
 		member(310, SQUARE2_MID, "モック 自分", 10, SELF_MID),
 		member(311, SQUARE2_MID, sho.displayName, 1, sho.mid),
 		member(312, SQUARE2_MID, aoi.displayName, 10, aoi.mid),
+	];
+	// One bot in メイン雑談. profileImageObsHash is a dummy hash like
+	// the square/member icons: clients map it to
+	// https://profile.line-scdn.net/<hash>, which 404s on the real
+	// CDN, but the URL generation itself is verifiable. expiredIn is
+	// a dummy TTL (1 day in ms; semantics unverified).
+	/** @type {import("./types.mjs").MockSquareBot[]} */
+	const squareBots = [
+		{
+			botMid: SQUARE_BOT_MID,
+			active: true,
+			displayName: SQUARE_BOT_NAME,
+			profileImageObsHash: "mock-square-bot-icon-1",
+			iconType: 0,
+			lastModifiedAt: T0,
+			expiredIn: 86400000,
+			squareChatMid: SQUARE_CHAT_MID,
+		},
 	];
 	const squares = [
 		{
@@ -299,6 +324,11 @@ function seedSquares() {
 			contentMetadata: { OID: "mock-square-image-1", FILE_NAME: "mock-square-image.png", MEDIA_CONTENT_INFO: '{"serviceType":"OBS"}' },
 			hasContent: true,
 		}),
+		// Bot message (from = v... bot mid, already read so the unread
+		// count / last message below stay as they were). Visible via
+		// fetchSquareChatEvents history and the fetchMyEvents replay;
+		// name/icon resolve through getSquareBot.
+		msg(SQUARE_BOT_MID, SQUARE_CHAT_MID, "Botからのお知らせです（モック）"),
 		msg(mid("p", 303), SQUARE_CHAT_MID, "未読のスクエアメッセージです", { readBySelf: false }),
 		// 開発メモ
 		msg(mid("p", 302), SQUARE_CHAT2_MID, "開発メモ: fetchSquareChatEvents は BACKWARD"),
@@ -307,7 +337,7 @@ function seedSquares() {
 		msg(mid("p", 310), SQUARE_CHAT3_MID, "趣味トーク開始", { readCount: 1 }),
 		msg(mid("p", 311), SQUARE_CHAT3_MID, "未読ありの趣味トークです", { readBySelf: false }),
 	];
-	return { squares, squareChats, squareMembers, squareMessages };
+	return { squares, squareChats, squareMembers, squareBots, squareMessages };
 }
 
 // Note seed (group note + square note). Square notes key on the Square

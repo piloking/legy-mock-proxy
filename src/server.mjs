@@ -6,8 +6,10 @@
 //   email login, profile, friends, chats, message history, send/react/
 //   unsend/mark-read, sync polling, E2EE key registration/negotiation and
 //   token refresh. Square RPC on /SQ1 (joined squares/chats, members,
-//   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend)
-//   and channel-token issue on /CH4 are included.
+//   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend),
+//   SquareBot getSquareBot on /BP1 (seed v-prefix bot in メイン雑談,
+//   NOTIFIED_ADD_BOT in the fetchMyEvents bootstrap) and channel-token
+//   issue on /CH4 are included.
 // - Note REST JSON mock: group note under /ext/note/nt/api/v57/... in
 //   the measured real JSON shape (HOME channel 1341209850
 //   channelAccessToken + homeId query; post/get answers
@@ -70,6 +72,7 @@ import {
 /** @typedef {import("./types.mjs").MockSquare} MockSquare */
 /** @typedef {import("./types.mjs").MockSquareChat} MockSquareChat */
 /** @typedef {import("./types.mjs").MockSquareMember} MockSquareMember */
+/** @typedef {import("./types.mjs").MockSquareBot} MockSquareBot */
 /** @typedef {import("./types.mjs").MockSquareEvent} MockSquareEvent */
 /** @typedef {import("./types.mjs").MockNote} MockNote */
 /** @typedef {import("./types.mjs").MockNoteComment} MockNoteComment */
@@ -224,6 +227,8 @@ const SQUARE_METHODS = new Set([
 	"destroyMessage",
 ]);
 const CHANNEL_METHODS = new Set(["issueChannelToken", "approveChannelAndIssueChannelToken"]);
+// SquareBotService (/BP1): getSquareBot only.
+const BOT_METHODS = new Set(["getSquareBot"]);
 const SHOP_METHODS = new Set(["getOwnedProductSummaries", "getProductByVersion", "createCombinationSticker", "canCreateCombinationSticker", "isStickerAvailableForCombinationSticker"]);
 // Mock owned sticker/emoji packages (shop service /TSHOP4).
 const SHOP_PACKAGES = [
@@ -418,6 +423,17 @@ export class LegyMock {
 				squareMid: chat.squareMid,
 			});
 		}
+		for (const bot of seed.squareBots) {
+			// Bot membership is learned from NOTIFIED_ADD_BOT (bots are
+			// not SquareMembers, so no create-member event carries
+			// them); replay it before the bot's seed message.
+			this.#pushSquareEvent({
+				type: 33, // NOTIFIED_ADD_BOT
+				squareChatMid: bot.squareChatMid,
+				botMid: bot.botMid,
+				botDisplayName: bot.displayName,
+			});
+		}
 		for (const m of seed.squareMessages) {
 			this.#pushSquareEvent({
 				type: this.#isSelfSquareMember(m.from) ? 1 : 0, // SEND / RECEIVE
@@ -505,6 +521,10 @@ export class LegyMock {
 		if (name === "getPreviousMessagesV2WithRequest") {
 			const req = args?.[2] ?? {};
 			return { chatMid: req[1], count: req[3] };
+		}
+		if (name === "getSquareBot") {
+			// GetSquareBotRequest.botMid is field 1 of the req struct.
+			return { botMid: args?.[1]?.[1] };
 		}
 		return {};
 	}
@@ -597,6 +617,17 @@ export class LegyMock {
 		return this.state.squareMembers.find((m) => m.squareMemberMid === mid);
 	}
 
+	/** @param {string} mid @returns {MockSquareBot | undefined} */
+	#squareBotOf(mid) {
+		return this.state.squareBots.find((b) => b.botMid === mid);
+	}
+
+	/** Sender display name for square events/status: member or bot.
+	 * @param {string} mid @returns {string | undefined} */
+	#senderDisplayName(mid) {
+		return this.#squareMemberOf(mid)?.displayName ?? this.#squareBotOf(mid)?.displayName;
+	}
+
 	/** @param {string} mid @returns {boolean} */
 	#isSelfSquareMember(mid) {
 		return this.#squareMemberOf(mid)?.userMid === SELF_MID;
@@ -633,7 +664,7 @@ export class LegyMock {
 			squareMid: ev.squareMid ?? chat?.squareMid,
 			senderDisplayName:
 				ev.senderDisplayName ??
-				(ev.message ? this.#squareMemberOf(ev.message.from)?.displayName : undefined),
+				(ev.message ? this.#senderDisplayName(ev.message.from) : undefined),
 			...ev,
 			// Snapshot so later react/unsend does not rewrite history events.
 			message: ev.message
@@ -941,6 +972,22 @@ export class LegyMock {
 		];
 	}
 
+	/** @param {MockSquareBot} b @returns {NestedArray} */
+	#squareBotFields(b) {
+		// SquareBot { 1: botMid, 2: active, 3: displayName,
+		// 4: profileImageObsHash, 5: iconType, 6: lastModifiedAt,
+		// 7: expiredIn }
+		return [
+			[11, 1, b.botMid],
+			[2, 2, b.active ?? true],
+			[11, 3, b.displayName],
+			[11, 4, b.profileImageObsHash],
+			[8, 5, b.iconType ?? 0],
+			[10, 6, b.lastModifiedAt],
+			[10, 7, b.expiredIn],
+		];
+	}
+
 	/** @param {MockSquareChat} c @returns {NestedArray} */
 	#squareChatFields(c) {
 		return [
@@ -1014,7 +1061,9 @@ export class LegyMock {
 	#squareMessageFields(m, state = 1) {
 		return [
 			[12, 1, this.#messageFields(m)],
-			[8, 3, 5], // fromType = MIDType.SQUARE_MEMBER
+			// fromType: MIDType.BOT (6) for v-prefix bot senders,
+			// SQUARE_MEMBER (5) otherwise.
+			[8, 3, m.from.startsWith("v") ? 6 : 5],
 			[10, 4, 4], // squareMessageRevision
 			[8, 5, state], // SquareMessageState: 1 SENT, 4 UNSENT
 		];
@@ -1026,7 +1075,7 @@ export class LegyMock {
 		const last = msgs[msgs.length - 1];
 		return [
 			[12, 3, last ? this.#squareMessageFields(last) : undefined],
-			[11, 4, last ? this.#squareMemberOf(last.from)?.displayName : undefined],
+			[11, 4, last ? this.#senderDisplayName(last.from) : undefined],
 			[
 				12,
 				5,
@@ -1163,6 +1212,23 @@ export class LegyMock {
 					: [];
 				break;
 			}
+			case 33: { // NOTIFIED_ADD_BOT -> payload fid 34
+				const chat = this.#squareChatOf(ev.squareChatMid);
+				const operator = chat ? this.#selfSquareMember(chat.squareMid) : undefined;
+				payload = [
+					[
+						12,
+						34,
+						[
+							[11, 1, ev.squareChatMid],
+							[12, 2, operator ? this.#squareMemberFields(operator) : undefined],
+							[11, 3, ev.botMid],
+							[11, 4, ev.botDisplayName],
+						],
+					],
+				];
+				break;
+			}
 			case 41: // MUTATE_MESSAGE -> fid 41 (react / edit reflection)
 				payload = [
 					[
@@ -1203,6 +1269,21 @@ export class LegyMock {
 	/** @param {number} code ChannelErrorCode @param {string} reason @returns {RpcResult} */
 	#channelException(code, reason) {
 		// ChannelException { 1: code, 2: reason, 3: parameterMap }
+		return {
+			exception: [code, reason],
+			exceptionFields: [
+				[8, 1, code],
+				[11, 2, reason],
+				[13, 3, [11, 11, {}]],
+			],
+		};
+	}
+
+	/** @param {number} code BotErrorCode @param {string} reason @returns {RpcResult} */
+	#botException(code, reason) {
+		// BotException { 1: errorCode, 2: reason, 3: parameterMap }
+		// Codes: 1 BOT_NOT_FOUND, 2 BOT_NOT_AVAILABLE,
+		// 400 ILLEGAL_ARGUMENT, 401 AUTHENTICATION_FAILED.
 		return {
 			exception: [code, reason],
 			exceptionFields: [
@@ -1382,6 +1463,9 @@ export class LegyMock {
 			if (path === "/CH4") {
 				return this.#channelException(3, "mock: AUTHENTICATIONI_FAILED (unknown token)");
 			}
+			if (path === "/BP1") {
+				return this.#botException(401, "mock: AUTHENTICATION_FAILED (unknown token)");
+			}
 			return { exception: [1, "mock: AUTHENTICATION_FAILED (unknown token)"] };
 		}
 		if (S.forceRefreshArmed && S.tokens.get(authToken).kind === "v3" && path === "/S4") {
@@ -1391,6 +1475,9 @@ export class LegyMock {
 		// Square sendMessage/unsendMessage share names with Talk, so the
 		// path decides; uniquely-named Square/Channel methods also route
 		// here if a client sends them elsewhere.
+		if (path === "/BP1" || BOT_METHODS.has(name)) {
+			return this.#squareBotRpc(path, name, arg1);
+		}
 		if (path === "/SQ1" || SQUARE_METHODS.has(name)) {
 			return this.#squareRpc(path, name, args, arg1);
 		}
@@ -2090,7 +2177,7 @@ export class LegyMock {
 			squareMid: chat.squareMid,
 			messageId: m.id,
 			message: m,
-			senderDisplayName: this.#squareMemberOf(m.from)?.displayName,
+			senderDisplayName: this.#senderDisplayName(m.from),
 			syncToken: `mock-sq-before-${m.id}`,
 		}));
 	}
@@ -2451,6 +2538,27 @@ export class LegyMock {
 		}
 	}
 
+	// ---------- SquareBot RPC (/BP1) ----------
+	// getSquareBot only. Request struct arrives as arg1
+	// (args[1] = the `req` field); GetSquareBotRequest.botMid is
+	// field 1. Unknown botMid answers BotException BOT_NOT_FOUND
+	// (real-server form unverified; the enum name is from
+	// linejs-types).
+
+	/** @param {string} path @param {string} name @param {any} arg1 @returns {RpcResult} */
+	#squareBotRpc(path, name, arg1) {
+		if (name !== "getSquareBot") {
+			return this.#botException(2, `mock: NOT_AVAILABLE_API ${name} (${path})`);
+		}
+		const botMid = arg1?.[1];
+		if (!botMid) return this.#botException(400, "mock: botMid required");
+		const bot = this.#squareBotOf(botMid);
+		if (!bot) return this.#botException(1, "mock: BOT_NOT_FOUND (unknown botMid)");
+		return {
+			fields: [[12, 0, [[12, 1, this.#squareBotFields(bot)]]]],
+		};
+	}
+
 	// ---------- Channel RPC (/CH4): note channel tokens ----------
 
 	/** @param {string} path @param {string} name @param {ThriftStruct} args @param {any} arg1 @returns {RpcResult} */
@@ -2547,7 +2655,7 @@ export class LegyMock {
 			if (path.startsWith("/obs/") || path.startsWith("/r/") || path.startsWith("/oa/")) {
 				return this.#obsDownload(req, path, send, sendJson);
 			}
-			if (["/S4", "/S3", "/SQ1", "/AS4", "/SYNC4", "/P4"].includes(path)) {
+			if (["/S4", "/S3", "/SQ1", "/BP1", "/AS4", "/SYNC4", "/P4"].includes(path)) {
 				return send(403, "");
 			}
 			return send(404, "");
@@ -3841,6 +3949,7 @@ export class LegyMock {
 				squares: S.squares,
 				squareChats: S.squareChats,
 				squareMembers: S.squareMembers,
+				squareBots: S.squareBots,
 				squareMessages: S.squareMessages,
 				squareEventSeq: S.squareEventSeq,
 				albums: S.albums,

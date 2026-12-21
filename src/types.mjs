@@ -136,6 +136,18 @@
  */
 
 /**
+ * Square bot (v-prefix mid). Bots are not SquareMembers: they never
+ * appear in getSquareChatMembers, and name/icon are only available
+ * through getSquareBot (/BP1). squareChatMid is mock-only (the chat
+ * the seed bot was added to; drives the NOTIFIED_ADD_BOT bootstrap
+ * event) and is not on the wire.
+ * @typedef {Omit<Partial<import("@evex-dev/linejs-types").SquareBot>, "active"> & {
+ *   botMid: string, displayName: string, squareChatMid: string,
+ *   active?: boolean,
+ * }} MockSquareBot
+ */
+
+/**
  * Internal Square event log entry. `type` is the SquareEventType
  * numeric value; payload shape is derived from it at encode time.
  * @typedef {object} MockSquareEvent
@@ -148,6 +160,8 @@
  * @property {MockMessage} [message] snapshot at event time
  * @property {string} [senderDisplayName]
  * @property {string} [sMemberMid] for NOTIFIED_MARK_AS_READ
+ * @property {string} [botMid] for NOTIFIED_ADD_BOT
+ * @property {string} [botDisplayName] for NOTIFIED_ADD_BOT
  * @property {number} [reqSeq]
  * @property {string} [syncToken] per-event override (BACKWARD history)
  */
@@ -312,6 +326,7 @@
  * @property {MockSquare[]} squares
  * @property {MockSquareChat[]} squareChats
  * @property {MockSquareMember[]} squareMembers
+ * @property {MockSquareBot[]} squareBots
  * @property {MockMessage[]} squareMessages
  * @property {MockNote[]} notes
  * @property {MockAlbum[]} albums

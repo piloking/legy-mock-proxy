@@ -194,6 +194,18 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   取り消し（NOTIFIED_DESTROY_MESSAGE）は状態とイベントログに反映され、
   `fetchMyEvents` / `fetchSquareChatEvents` で新着として取れる。
   例外は SquareException 形式（404 NOT_FOUND 等）。
+- SquareBot RPC `/BP1`: `getSquareBot`（`{botMid}` →
+  `{squareBot:{botMid,active,displayName,profileImageObsHash,
+  iconType,lastModifiedAt,expiredIn}}`）。seed bot 1体
+  （`v...`「お知らせBot（モック）」）がメイン雑談に発言1件を持ち、
+  `fetchMyEvents` bootstrap で `NOTIFIED_ADD_BOT` も再生される
+  （botは SquareMember ではないので `getSquareChatMembers` には
+  出ない。名前/アイコンは `getSquareBot` でのみ解決）。
+  `profileImageObsHash` はダミーhash（`mock-square-bot-icon-1`。
+  実CDNでは404、URL生成の確認用）。未知botMidは BotException
+  `BOT_NOT_FOUND`（実形式未検証、enum名は linejs-types 由来）。
+  request log（`/__mock__/requests`）に `{rpc:"getSquareBot",
+  path:"/BP1", botMid}` が残る。
 - note mock: channel token発行 `issueChannelToken` /
   `approveChannelAndIssueChannelToken`（`/CH4`）。戻り値の field1
   `token: "mock-channel-token-<channelId>"` と field5
@@ -329,8 +341,8 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
 ```
 GET  /__mock__/health
 GET  /__mock__/state            profile/friends/chats/messages/squares/
-                                squareChats/squareMembers/squareMessages/
-                                notes/revision
+                                squareChats/squareMembers/squareBots/
+                                squareMessages/notes/revision
 GET  /__mock__/requests         直近のリクエスト/RPCログ
 GET  /__mock__/legy-public-key  { publicKeyPem }
 POST /__mock__/reset
