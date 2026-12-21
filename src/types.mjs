@@ -60,6 +60,8 @@
  *   not the MIDType union, because it is computed from mids/paths)
  * @property {number} createdTime
  * @property {string} [text]
+ * @property {boolean} [unsent] unsent: kept in state/history,
+ *   body cleared on the wire (Square state=UNSENT)
  * @property {number} contentType ContentType numeric value
  * @property {Record<string, string>} contentMetadata
  * @property {Buffer[]} [chunks] E2EE chunks
@@ -87,6 +89,8 @@
  * @property {string} userid
  * @property {string} [displayNameOverridden] own rename of the contact
  * @property {number} [favoriteTime] pin timestamp (0/absent = not pinned)
+ * @property {boolean} [official] official account: Contact.type
+ *   PROMOTION_BOT (8), getContactsV3 userType BOT (2); not a friend
  */
 
 /**

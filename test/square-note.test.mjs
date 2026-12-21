@@ -294,7 +294,8 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 	const drained = await sq.fetchMyEvents({ syncToken: mineRead.syncToken, limit: 100 });
 	assert.deepEqual(drained.events.map((ev) => ev.type), ["NOTIFIED_MARK_AS_READ"]);
 
-	// Unsend removes it from history and emits destroy.
+	// Unsend keeps it in history as state=UNSENT (body cleared on
+	// the wire) and emits destroy.
 	const unsent = await sq.unsendMessage({
 		squareChatMid: SQUARE_CHAT_MID,
 		messageId: sentMsg.id,
@@ -307,7 +308,13 @@ test("Square RPC: joined/members/history/send/read/react/unsend/fetchMyEvents", 
 		squareChatMid: SQUARE_CHAT_MID,
 		limit: 50,
 	});
-	assert.ok(!hist3.events.map(eventMessage).some((m) => m.id === sentMsg.id));
+	const unsentHist = hist3.events.find((ev) => eventMessage(ev)?.id === sentMsg.id);
+	assert.ok(unsentHist, "unsent message stays in history");
+	const unsentSquareMessage =
+		unsentHist.payload.receiveMessage?.squareMessage ??
+		unsentHist.payload.sendMessage?.squareMessage;
+	assert.equal(unsentSquareMessage.state, "UNSENT");
+	assert.ok(!eventMessage(unsentHist).text, "unsent body cleared on the wire");
 });
 
 test("Square pagination, unknown chat, unauthenticated", async () => {

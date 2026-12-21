@@ -19,6 +19,19 @@ export const FRIENDS = [
 	{ mid: mid("u", 4), displayName: "高橋 葵", statusMessage: "", userid: "mock_aoi" },
 	{ mid: mid("u", 5), displayName: "田中 翔", statusMessage: "未読あり", userid: "mock_sho" },
 ];
+// Official account: in the contacts seed so getContacts/V3 resolve
+// it (type PROMOTION_BOT / userType BOT), but excluded from
+// getUserFriendIds -- it is not a friend. It has a 1:1 chat with a
+// seed message so chat-category filtering can be checked.
+export const OFFICIAL_MID = mid("u", 6);
+export const OFFICIAL_NAME = "公式アカウント（モック）";
+FRIENDS.push({
+	mid: OFFICIAL_MID,
+	displayName: OFFICIAL_NAME,
+	statusMessage: "モックの公式アカウント",
+	userid: "mock_official",
+	official: true,
+});
 export const GROUP_MID = mid("c", 100);
 export const GROUP_NAME = "モック開発グループ";
 
@@ -153,6 +166,13 @@ export function seedMessages() {
 		msg(sho, SELF_MID, 0, "未読メッセージ2"),
 		// 高橋 葵: chat exists, no messages yet is also fine; give one old message
 		msg(aoi, SELF_MID, 0, "久しぶり！"),
+		// Long-message seed (truncation + popup QA): >1000 chars.
+		msg(ken, SELF_MID, 0, `長文seed開始 ${"あ".repeat(1200)} 長文seed末尾`),
+		// Unsent seed: history returns it with
+		// contentMetadata.UNSENT="true" and the body present.
+		msg(hana, SELF_MID, 0, "取消済みseedメッセージ（モック）", { unsent: true }),
+		// Official account announcement (1:1 chat).
+		msg(OFFICIAL_MID, SELF_MID, 0, "公式アカウントからのお知らせ（モック）"),
 	];
 }
 

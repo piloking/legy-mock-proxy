@@ -590,7 +590,13 @@ export class LegyMock {
 			type: opType,
 			param1: message.toType === 0 ? (message.from === SELF_MID ? message.to : message.from) : message.to,
 			param2: message.id,
-			message,
+			// Snapshot so a later unsend does not rewrite the
+			// original receive operation (body cleared on the wire).
+			message: {
+				...message,
+				contentMetadata: { ...(message.contentMetadata ?? {}) },
+				reactions: (message.reactions ?? []).map((r) => ({ ...r })),
+			},
 		});
 		return message;
 	}
@@ -735,6 +741,48 @@ export class LegyMock {
 			message.contentMetadata = { e2eeVersion: "2", contentType: "0", e2eeMark: "2" };
 		}
 		return this.#addMessage(message, 26); // RECEIVE_MESSAGE
+	}
+
+/**
+	 * Inject an unsend (admin API / tests): mark the message unsent
+	 * and push DESTROY (Talk 65) / NOTIFIED_DESTROY_MESSAGE
+	 * (Square 5). The message stays in state; history returns it
+	 * body-cleared (Square: state=UNSENT), like the real server.
+	 * @param {{ to?: string, messageId?: string, square?: boolean }} [input]
+	 *   to = chatMid / squareChatMid (default: chat of the latest
+	 *   message), messageId = target (default: latest in chat),
+	 *   square = target a Square chat (implied by an m/t `to`)
+	 * @returns {{ chatMid: string, messageId: string, square: boolean }}
+	 */
+	injectUnsend({ to, messageId, square } = {}) {
+		const isSquare = square ?? Boolean(to && (to.startsWith("m") || to.startsWith("t")));
+		if (isSquare) {
+			const message = messageId
+				? this.state.squareMessages.find((m) => m.id === String(messageId))
+				: this.#squareMessagesIn(to ?? this.state.squareChats[0]?.squareChatMid).at(-1);
+			if (!message) throw new Error("inject-unsend: no target square message");
+			message.unsent = true;
+			this.#pushSquareEvent({
+				type: 5, // NOTIFIED_DESTROY_MESSAGE
+				squareChatMid: message.to,
+				messageId: message.id,
+			});
+			return { chatMid: message.to, messageId: message.id, square: true };
+		}
+		const message = messageId
+			? this.state.messages.find((m) => m.id === String(messageId))
+			: to
+				? this.#messagesIn(to).at(-1)
+				: this.state.messages.at(-1);
+		if (!message) throw new Error("inject-unsend: no target message");
+		message.unsent = true;
+		const chatMid = this.#talkChatMidOf(message);
+		this.#pushOperation({
+			type: 65, // NOTIFIED_DESTROY_MESSAGE
+			param1: chatMid,
+			param2: message.id,
+		});
+		return { chatMid, messageId: message.id, square: false };
 	}
 
 	// ---------- Square state helpers ----------
@@ -1221,7 +1269,7 @@ export class LegyMock {
 		return [
 			[11, 1, f.mid],
 			[10, 2, 1766000000000],
-			[8, 10, 0], // ContactType.MID
+			[8, 10, f.official ? 8 : 0], // ContactType.PROMOTION_BOT / MID
 			[8, 11, 1], // ContactStatus.FRIEND
 			[11, 22, f.displayName],
 			[11, 26, f.statusMessage],
@@ -1242,10 +1290,16 @@ export class LegyMock {
 			[11, 4, m.id],
 			[10, 5, m.createdTime],
 			[10, 6, m.createdTime],
-			[11, 10, m.text],
+			// Unsent Talk: history carries contentMetadata
+			// UNSENT="true" (real-device confirmed 2026-12-21) with
+			// the body still present. Unsent Square (toType 4):
+			// state=UNSENT and the body is cleared on the wire.
+			[11, 10, m.unsent && m.toType === 4 ? undefined : m.text],
 			[2, 14, m.hasContent ?? false],
 			[8, 15, m.contentType],
-			[13, 18, [11, 11, m.contentMetadata ?? {}]],
+			[13, 18, [11, 11, m.unsent && m.toType !== 4
+				? { ...(m.contentMetadata ?? {}), UNSENT: "true" }
+				: (m.contentMetadata ?? {})]],
 			[3, 19, 0],
 			[15, 20, [11, m.chunks]],
 			[11, 21, m.relatedMessageId],
@@ -1450,7 +1504,7 @@ export class LegyMock {
 	}
 
 	/** @param {MockMessage} m @param {number} [state] SquareMessageState @returns {NestedArray} */
-	#squareMessageFields(m, state = 1) {
+	#squareMessageFields(m, state = m.unsent ? 4 : 1) {
 		return [
 			[12, 1, this.#messageFields(m)],
 			// fromType: MIDType.BOT (6) for v-prefix bot senders,
@@ -2386,13 +2440,15 @@ export class LegyMock {
 			}
 			case "unsendMessage": {
 				const messageId = args?.[2];
-				const idx = S.messages.findIndex((m) => m.id === String(messageId));
-				if (idx === -1) return { exception: [64, "mock: MESSAGE_NOT_FOUND"] };
-				const [removed] = S.messages.splice(idx, 1);
+				const message = S.messages.find((m) => m.id === String(messageId));
+				if (!message) return { exception: [64, "mock: MESSAGE_NOT_FOUND"] };
+				// Kept in state/history with the body cleared on the
+				// wire; only the unsent flag flips.
+				message.unsent = true;
 				this.#pushOperation({
 					type: 65, // NOTIFIED_DESTROY_MESSAGE
-					param1: removed.toType === 0 ? removed.to : removed.to,
-					param2: removed.id,
+					param1: this.#talkChatMidOf(message),
+					param2: message.id,
 				});
 				return { fields: [] };
 			}
@@ -2573,7 +2629,7 @@ export class LegyMock {
 
 			case "getUserFriendIds":
 				return {
-					fields: [[12, 0, [[14, 1, [11, S.friends.map((f) => f.mid)]]]]],
+					fields: [[12, 0, [[14, 1, [11, S.friends.filter((f) => !f.official).map((f) => f.mid)]]]]],
 				};
 			case "getContactsV3": {
 				const targets = arg1[1] ?? [];
@@ -2582,6 +2638,7 @@ export class LegyMock {
 					.filter(Boolean)
 					.map((f) => [
 						[11, 1, f.mid],
+						[8, 2, f.official ? 2 : 1], // userType BOT / USER
 						[
 							12,
 							3,
@@ -2740,8 +2797,9 @@ export class LegyMock {
 	}
 
 	/**
-	 * Synthesize history events from current messages (so unsent
-	 * messages do not resurrect and reactions/read state are current).
+	 * Synthesize history events from current messages (unsent ones
+	 * carry state=UNSENT with the body cleared; reactions/read
+	 * state are current).
 	 * Each event's syncToken is "mock-sq-before-<messageId>", usable as
 	 * the BACKWARD anchor for the next older page.
 	 * @param {MockSquareChat} chat @param {MockMessage[]} msgs
@@ -3095,7 +3153,8 @@ export class LegyMock {
 				if (name === "unsendMessage" && !this.#isSelfSquareMember(S.squareMessages[idx].from)) {
 					return this.#squareException(403, "mock: can only unsend own message");
 				}
-				const [removed] = S.squareMessages.splice(idx, 1);
+				const removed = S.squareMessages[idx];
+				removed.unsent = true;
 				this.#pushSquareEvent({
 					type: 5, // NOTIFIED_DESTROY_MESSAGE
 					squareChatMid: chat.squareChatMid,
@@ -3107,7 +3166,7 @@ export class LegyMock {
 						[
 							12,
 							0,
-							[[12, 1, this.#squareMessageFields({ ...removed, text: undefined }, 4)]],
+							[[12, 1, this.#squareMessageFields(removed, 4)]],
 						],
 					],
 				};
@@ -4608,6 +4667,15 @@ export class LegyMock {
 				const input = JSON.parse(body.toString() || "{}");
 				const read = this.injectSquareRead(input);
 				return sendJson(200, { ok: true, ...read, squareEventSeq: S.squareEventSeq });
+			} catch (err) {
+				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
+			}
+		}
+		if (req.method === "POST" && path === "/__mock__/inject-unsend") {
+			try {
+				const input = JSON.parse(body.toString() || "{}");
+				const result = this.injectUnsend(input);
+				return sendJson(200, { ok: true, ...result, revision: S.revision });
 			} catch (err) {
 				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
 			}

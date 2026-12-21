@@ -72,11 +72,11 @@ test("QR login (legacy) -> profile/friends/chats/history/send/sync", async () =>
 	assert.match(client.base.authToken, /^mock-legacy-token-/);
 
 	const ids = await client.base.talk.getAllContactIds({ syncReason: "INTERNAL" });
-	assert.equal(ids.length, 4);
+	assert.equal(ids.length, 5); // 4 friends + official account
 	const contacts = await client.base.talk.getContacts({ mids: ids });
 	assert.deepEqual(
 		contacts.map((c) => c.displayName),
-		["佐藤 花", "鈴木 健", "高橋 葵", "田中 翔"],
+		["佐藤 花", "鈴木 健", "高橋 葵", "田中 翔", "公式アカウント（モック）"],
 	);
 
 	const boxes = await client.base.talk.getMessageBoxes({
@@ -87,7 +87,7 @@ test("QR login (legacy) -> profile/friends/chats/history/send/sync", async () =>
 		},
 		syncReason: "INTERNAL",
 	});
-	assert.equal(boxes.messageBoxes.length, 5);
+	assert.equal(boxes.messageBoxes.length, 6); // + official 1:1
 	const shoBox = boxes.messageBoxes.find((b) => b.id === ids[3]);
 	assert.equal(shoBox.unreadCount, 2);
 
@@ -114,6 +114,17 @@ test("QR login (legacy) -> profile/friends/chats/history/send/sync", async () =>
 	});
 	assert.equal(recent.at(-1).reactions[0].reactionType.predefinedReactionType, "LOVE");
 	await client.base.talk.unsendMessage({ seq: 99, messageId: sent.id });
+	// Unsend keeps the row in history, marked
+	// contentMetadata.UNSENT="true" with the body present
+	// (real-device form, 2026-12-21).
+	const afterUnsend = await client.base.talk.getRecentMessagesV2({
+		messageBoxId: hana,
+		messagesCount: 3,
+	});
+	const unsentRow = afterUnsend.find((m) => m.id === sent.id);
+	assert.ok(unsentRow, "unsent message stays in history");
+	assert.equal(unsentRow.contentMetadata?.UNSENT, "true");
+	assert.equal(unsentRow.text, "送信テスト");
 
 	// Mark-read clears the unread count.
 	const shoHistory = await client.base.talk.getRecentMessagesV2({

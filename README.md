@@ -350,6 +350,11 @@ POST /__mock__/inject-message   { from?, to?, text, contentType?, e2ee? }
 POST /__mock__/inject-square-message { from?, to?, text, contentType? }
                                 Square新着注入（to=squareChatMid、fromは
                                 squareMemberMid か user mid）
+POST /__mock__/inject-unsend    { to?, messageId?, square? }
+                                送信取消注入（Talk 65 / Square 5。
+                                to=chatMid/squareChatMid、messageId
+                                省略時は最新。履歴には本文クリア済み
+                                （Squareは state=UNSENT）で残る）
 POST /__mock__/inject-square-read { from?, to?, messageId? }
                                 Square既読注入（NOTIFIED_MARK_AS_READ。
                                 from=既読者 squareMemberMid か user mid、

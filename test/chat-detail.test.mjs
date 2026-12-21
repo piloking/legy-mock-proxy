@@ -233,7 +233,7 @@ test("request log records detail-fetch batch sizes", async () => {
 	assert.equal(getChats.at(-1).chatMidCount, 1);
 	assert.deepEqual(getChats.at(-1).chatMids, [GROUP_MID]);
 	const getContacts = requests.filter((r) => r.rpc === "getContacts");
-	assert.equal(getContacts.at(-1).contactMidCount, 4);
+	assert.equal(getContacts.at(-1).contactMidCount, FRIENDS.length);
 	const settings = requests.filter((r) => r.rpc === "getNotificationSettings");
 	assert.equal(settings.at(-1).chatMidCount, 1);
 });
