@@ -465,6 +465,23 @@ test("square invite/join/ticket/emid/authority + leave chat/square", async () =>
 		assert.equal(res.invitationURL, `https://line.me/ti/g2/${SQUARE_INVITATION_TICKET}`);
 	}
 
+	// Age-verification requirement: exception reason text only.
+	await assert.rejects(
+		client.base.talk.findChatByTicket({ request: { ticketId: "mock-group-ticket-age" } }),
+		/年齢確認が完了していないため、このグループに参加できません/,
+	);
+	await assert.rejects(
+		sq.findSquareByInvitationTicket({ request: { invitationTicket: "mock-square-ticket-age" } }),
+		/年齢確認が完了していないため、このオープンチャットに参加できません/,
+	);
+
+	// findSquareByInvitationTicket (non-V2, the g2 resolver) preview.
+	const foundV1 = await sq.findSquareByInvitationTicket({
+		request: { invitationTicket: JOINABLE_SQUARE_TICKET },
+	});
+	assert.equal(foundV1.square.mid, JOINABLE_SQUARE_MID);
+	assert.equal(foundV1.chat.squareChatMid, JOINABLE_SQUARE_CHAT_MID);
+
 	// findSquareByInvitationTicketV2 preview, then joinSquare.
 	const found = await sq.findSquareByInvitationTicketV2({
 		request: { invitationTicket: JOINABLE_SQUARE_TICKET },

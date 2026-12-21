@@ -3096,6 +3096,11 @@ export class LegyMock {
 			}
 			case "findChatByTicket": {
 				// { 1: ticketId } -> { 1: chat } (join preview).
+				// Age-verification requirement: TalkException reason
+				// text only (the app displays it verbatim).
+				if (arg1[1] === "mock-group-ticket-age") {
+					return { exception: [73, "年齢確認が完了していないため、このグループに参加できません。年齢確認を行ってください。"] };
+				}
 				const chat = S.chats.find(
 					(c) => c.type === 0 && c.invitationTicket
 						&& c.invitationTicket === arg1[1],
@@ -4291,6 +4296,9 @@ export class LegyMock {
 				// Response fids 1-8 (+10 freeTrialEligible on V2);
 				// V2 chatStatus is WithoutMessage, V1 is full status.
 				const ticket = name.endsWith("V2") ? req[1] : (req[2] ?? req[1]);
+				if (ticket === "mock-square-ticket-age") {
+					return this.#squareException(403, "年齢確認が完了していないため、このオープンチャットに参加できません。年齢確認を行ってください。");
+				}
 				const sq = S.squares.find(
 					(x) => x.invitationTicket && x.invitationTicket === ticket,
 				);
