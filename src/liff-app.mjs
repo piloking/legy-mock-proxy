@@ -6,7 +6,12 @@
 //   stand-in (/mock-api/...), Bearer access token,
 // - closeWindow / openWindow / iap via the window._liff bridge
 //   (postMessage(apiName, featureToken, callbackId, paramsJSON),
-//   answer arrives as a same-named event with detail={callbackId,...}).
+//   answer arrives as a same-named event with detail={callbackId,...}),
+// - liff://app/<own liffId>?feature_token=...&foo=bar&baz=qux
+//   self-relaunch navigation (SquareMain-style restart), as both an
+//   anchor (#liff-scheme-link) and a location.assign button
+//   (#liff-scheme-assign). The feature_token value here is a dummy
+//   ("mock-carried-feature"); never put a real one in this page.
 // Results are rendered as text so QA can assert them.
 export const LIFF_APP_HTML = `<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>モックLIFF</title></head>
@@ -21,6 +26,8 @@ export const LIFF_APP_HTML = `<!doctype html>
 <button id="btn-iap" type="button">iap</button>
 <button id="btn-open" type="button">openWindow</button>
 <button id="btn-close" type="button">closeWindow</button>
+<a id="liff-scheme-link" href="#">liff://再起動</a>
+<button id="liff-scheme-assign" type="button">liff://assign再起動</button>
 <script>
 const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
 const accessToken = hash.get("access_token");
@@ -28,6 +35,14 @@ const featureToken = hash.get("feature_token");
 // isInClient equivalent (LIFF-SDK.md §7): UA判定のみ。
 const isInClient = /Line\\/\\d+\\.\\d+\\.\\d+ LIFF/.test(navigator.userAgent) ||
   (/Line\\/\\d+\\.\\d+\\.\\d+/.test(navigator.userAgent) && Boolean(accessToken));
+// Own liffId from /liff-app/<liffId> (extra path segments ignored).
+const liffId = decodeURIComponent(location.pathname.split("/")[2] || "");
+const schemeUrl = "liff://app/" + encodeURIComponent(liffId) +
+  "?feature_token=mock-carried-feature&foo=bar&baz=qux";
+document.getElementById("liff-scheme-link").href = schemeUrl;
+document.getElementById("liff-scheme-assign").onclick = () => {
+  location.assign(schemeUrl);
+};
 const statusEl = document.getElementById("status");
 const profileEl = document.getElementById("profile");
 const resultEl = document.getElementById("result");
