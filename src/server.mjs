@@ -42,6 +42,10 @@
 //   event-driven name/pin/mute/memberCount updates. The request log
 //   records getChats/getContacts/getNotificationSettings batch sizes
 //   for TTL-burst assertions.
+// - QR login approval is controllable via /__mock__/qr-login
+//   (immediate default / manual hold + approve / expired Timeout,
+//   polling budget); held checks abort cleanly on client disconnect
+//   and log outcome/aborted in the request log.
 // - No CORS headers anywhere: same-origin access is the point. Admin APIs
 //   under /__mock__/ are the only JSON endpoints.
 //
@@ -147,7 +151,23 @@ import {
  *   squareMemberSeq: number,
  *   joinTokens: Map<string, string>,
  *   joinTokenSeq: number,
+ *   qrLogin: QrLoginControl,
  * }} MockState
+ *
+ * QR login approval control (admin API /__mock__/qr-login):
+ * mode/pinMode "immediate" (default) | "manual" (hold the check
+ * RPC until approve) | "expired" (Timeout exception each poll).
+ * @typedef {object} QrLoginControl
+ * @property {string} mode checkQrCodeVerified mode
+ * @property {string} pinMode checkPinCodeVerified mode
+ * @property {number} longPollingMaxCount createQrCodeForSecure field 2
+ * @property {number} longPollingIntervalSec createQrCodeForSecure field 3
+ * @property {Set<any>} pendingQr held checkQrCodeVerified waiters
+ * @property {Set<any>} pendingPin held checkPinCodeVerified waiters
+ * @property {boolean} armedQr approve with no waiter: next QR check passes
+ * @property {boolean} armedPin approve with no waiter: next PIN check passes
+ * @property {{ checkQrCodeVerified: number, checkPinCodeVerified: number,
+ *   aborted: number }} counts
  */
 
 /**
@@ -288,6 +308,28 @@ const OBS_FEATURE_GENERAL = 2;
 // x-line-access. Everything uploaded at runtime requires auth.
 const SEED_OBS_OIDS = new Set(["mock-image-1", "mock-square-image-1", "mock-file-1"]);
 
+// QR login control defaults: immediate approval (existing QA
+// compatibility) and the historical createQrCodeForSecure polling
+// values. Admin API can switch to manual/expired and shrink the
+// polling budget so expiry reproduces quickly.
+export const QR_LOGIN_MODES = ["immediate", "manual", "expired"];
+export const DEFAULT_QR_LONG_POLLING_MAX_COUNT = 12;
+export const DEFAULT_QR_LONG_POLLING_INTERVAL_SEC = 1;
+/** @returns {QrLoginControl} */
+function defaultQrLoginControl() {
+	return {
+		mode: "immediate",
+		pinMode: "immediate",
+		longPollingMaxCount: DEFAULT_QR_LONG_POLLING_MAX_COUNT,
+		longPollingIntervalSec: DEFAULT_QR_LONG_POLLING_INTERVAL_SEC,
+		pendingQr: new Set(),
+		pendingPin: new Set(),
+		armedQr: false,
+		armedPin: false,
+		counts: { checkQrCodeVerified: 0, checkPinCodeVerified: 0, aborted: 0 },
+	};
+}
+
 let tokenCounter = 0;
 /** @param {MockState} state @param {"v3" | "legacy"} kind
  * @returns {{ accessToken: string, refreshToken?: string,
@@ -398,6 +440,13 @@ export class LegyMock {
 
 	/** @returns {void} */
 	reset() {
+		// Held QR/PIN checks from before the reset must not leak:
+		// release them with a Timeout exception (the session they
+		// were polling no longer exists).
+		if (this.state?.qrLogin) {
+			this.#releaseQrWaiters("qr", this.#qrTimeoutResult("checkQrCodeVerified"));
+			this.#releaseQrWaiters("pin", this.#qrTimeoutResult("checkPinCodeVerified"));
+		}
 		const seed = seedState();
 		this.state = {
 			...seed,
@@ -446,6 +495,7 @@ export class LegyMock {
 			// Single-use: joinSquare consumes the token it accepts.
 			joinTokens: new Map(),
 			joinTokenSeq: 0,
+			qrLogin: defaultQrLoginControl(),
 		};
 		// Bootstrap only for Squares/chats self has joined: the
 		// joinable seed Square must not reconstruct as joined.
@@ -528,6 +578,10 @@ export class LegyMock {
 
 	/** @returns {Promise<void>} */
 	close() {
+		if (this.state?.qrLogin) {
+			this.#releaseQrWaiters("qr", this.#qrTimeoutResult("checkQrCodeVerified"));
+			this.#releaseQrWaiters("pin", this.#qrTimeoutResult("checkPinCodeVerified"));
+		}
 		return new Promise((resolve) => {
 			this.http.closeAllConnections?.();
 			this.http.close(() => resolve());
@@ -543,6 +597,206 @@ export class LegyMock {
 		// count RPCs from this log, and truncation silently breaks counts.
 		if (this.state.requestLog.length > 5000) this.state.requestLog.shift();
 		if (this.options.log) console.log("[legy-mock-proxy]", JSON.stringify(entry));
+	}
+
+	/** Like #log but returns the stored entry so a held QR/PIN check
+	 * can record its outcome (approved / timeout / aborted) in place.
+	 * @param {Record<string, any>} entry @returns {Record<string, any>} */
+	#logEntry(entry) {
+		const stored = { at: Date.now(), ...entry };
+		this.state.requestLog.push(stored);
+		if (this.state.requestLog.length > 5000) this.state.requestLog.shift();
+		if (this.options.log) console.log("[legy-mock-proxy]", JSON.stringify(stored));
+		return stored;
+	}
+
+	// ---------- QR login control ----------
+
+	/** @returns {RpcResult} */
+	#qrVerifiedResult() {
+		return { fields: [[12, 0, [[2, 1, true]]]] };
+	}
+
+	/** Timeout exception for an expired poll. linejs keeps polling
+	 * while the error message matches /Timeout|status=408|status=410/
+	 * and gives up (TimeoutError) at longPollingMaxCount, so the
+	 * reason carries both markers.
+	 * @param {string} name @returns {RpcResult} */
+	#qrTimeoutResult(name) {
+		return { exception: [408, `mock: ${name} Timeout status=408 (QR login expired)`] };
+	}
+
+	/** Public summary of the QR login control (admin API / state).
+	 * @returns {Record<string, any>} */
+	#qrLoginSummary() {
+		const q = this.state.qrLogin;
+		return {
+			mode: q.mode,
+			pinMode: q.pinMode,
+			longPollingMaxCount: q.longPollingMaxCount,
+			longPollingIntervalSec: q.longPollingIntervalSec,
+			pending: { qr: q.pendingQr.size, pin: q.pendingPin.size },
+			armed: { qr: q.armedQr, pin: q.armedPin },
+			counts: { ...q.counts },
+		};
+	}
+
+	/** Resolve every held waiter of one kind; returns how many.
+	 * @param {"qr" | "pin"} kind @param {RpcResult} result @returns {number} */
+	#releaseQrWaiters(kind, result) {
+		const pending = kind === "qr"
+			? this.state.qrLogin.pendingQr
+			: this.state.qrLogin.pendingPin;
+		let released = 0;
+		for (const waiter of [...pending]) {
+			if (waiter.settle(result)) released++;
+		}
+		return released;
+	}
+
+	/** Approve QR and/or PIN login: release held checks, or arm the
+	 * next check when none is held yet (approve-before-poll race).
+	 * @param {"qr" | "pin" | "both"} target
+	 * @returns {{ released: { qr: number, pin: number } }} */
+	approveQrLogin(target = "both") {
+		const q = this.state.qrLogin;
+		const released = { qr: 0, pin: 0 };
+		if (target === "qr" || target === "both") {
+			released.qr = this.#releaseQrWaiters("qr", this.#qrVerifiedResult());
+			if (released.qr === 0) q.armedQr = true;
+		}
+		if (target === "pin" || target === "both") {
+			released.pin = this.#releaseQrWaiters("pin", this.#qrVerifiedResult());
+			if (released.pin === 0) q.armedPin = true;
+		}
+		return { released };
+	}
+
+	/** Apply a QR login control update (admin API). Switching a kind
+	 * to "immediate" releases its held checks as approved, to
+	 * "expired" as Timeout; an explicit mode also clears its armed
+	 * approval so the new mode is deterministic. null restores the
+	 * default for that field. Throws on invalid input.
+	 * @param {Record<string, any>} input @returns {Record<string, any>} */
+	setQrLoginControl(input) {
+		const q = this.state.qrLogin;
+		const checkMode = (value, field) => {
+			if (value === undefined) return undefined;
+			if (value === null) return "immediate";
+			if (!QR_LOGIN_MODES.includes(value)) {
+				throw new Error(`${field} must be one of ${QR_LOGIN_MODES.join("/")} or null`);
+			}
+			return value;
+		};
+		const mode = checkMode(input.mode, "mode");
+		const pinMode = checkMode(input.pinMode, "pinMode");
+		let maxCount;
+		if (input.longPollingMaxCount !== undefined) {
+			if (input.longPollingMaxCount === null) {
+				maxCount = DEFAULT_QR_LONG_POLLING_MAX_COUNT;
+			} else if (Number.isInteger(input.longPollingMaxCount)
+				&& input.longPollingMaxCount >= 1 && input.longPollingMaxCount <= 1000) {
+				maxCount = input.longPollingMaxCount;
+			} else {
+				throw new Error("longPollingMaxCount must be an integer 1..1000 or null");
+			}
+		}
+		let intervalSec;
+		if (input.longPollingIntervalSec !== undefined) {
+			if (input.longPollingIntervalSec === null) {
+				intervalSec = DEFAULT_QR_LONG_POLLING_INTERVAL_SEC;
+			} else if (typeof input.longPollingIntervalSec === "number"
+				&& Number.isFinite(input.longPollingIntervalSec)
+				&& input.longPollingIntervalSec >= 0 && input.longPollingIntervalSec <= 3600) {
+				intervalSec = input.longPollingIntervalSec;
+			} else {
+				throw new Error("longPollingIntervalSec must be a number 0..3600 or null");
+			}
+		}
+		if (maxCount !== undefined) q.longPollingMaxCount = maxCount;
+		if (intervalSec !== undefined) q.longPollingIntervalSec = intervalSec;
+		const applyMode = (kind, next) => {
+			if (next === undefined) return;
+			if (kind === "qr") { q.mode = next; q.armedQr = false; }
+			else { q.pinMode = next; q.armedPin = false; }
+			if (next === "immediate") {
+				this.#releaseQrWaiters(kind, this.#qrVerifiedResult());
+			} else if (next === "expired") {
+				this.#releaseQrWaiters(kind, this.#qrTimeoutResult(
+					kind === "qr" ? "checkQrCodeVerified" : "checkPinCodeVerified",
+				));
+			}
+		};
+		applyMode("qr", mode);
+		applyMode("pin", pinMode);
+		return this.#qrLoginSummary();
+	}
+
+	/** checkQrCodeVerified / checkPinCodeVerified under the control:
+	 * immediate (or armed) approves at once, expired answers a
+	 * Timeout exception, manual holds until approve / mode switch /
+	 * reset / client abort. An abort removes the waiter (no leak)
+	 * and marks the request-log entry aborted.
+	 * @param {"qr" | "pin"} kind
+	 * @param {{ signal?: AbortSignal, logEntry?: Record<string, any> }} [ctx]
+	 * @returns {Promise<RpcResult & { aborted?: boolean }>} */
+	async #checkQrLogin(kind, ctx = {}) {
+		const q = this.state.qrLogin;
+		const name = kind === "qr" ? "checkQrCodeVerified" : "checkPinCodeVerified";
+		q.counts[name]++;
+		const mode = kind === "qr" ? q.mode : q.pinMode;
+		if (ctx.logEntry) {
+			ctx.logEntry.qrLoginMode = mode;
+			ctx.logEntry.pending = mode === "manual";
+		}
+		const finish = (result, outcome) => {
+			if (ctx.logEntry) {
+				ctx.logEntry.pending = false;
+				ctx.logEntry.outcome = outcome;
+				if (result.exception) ctx.logEntry.exception = result.exception[1];
+			}
+			return result;
+		};
+		if (mode === "expired") return finish(this.#qrTimeoutResult(name), "timeout");
+		if (mode === "immediate") return finish(this.#qrVerifiedResult(), "immediate");
+		// manual
+		const armed = kind === "qr" ? q.armedQr : q.armedPin;
+		if (armed) {
+			if (kind === "qr") q.armedQr = false;
+			else q.armedPin = false;
+			return finish(this.#qrVerifiedResult(), "approved");
+		}
+		if (ctx.signal?.aborted) {
+			q.counts.aborted++;
+			if (ctx.logEntry) ctx.logEntry.aborted = true;
+			return finish({ aborted: true }, "aborted");
+		}
+		return new Promise((resolve) => {
+			const pending = kind === "qr" ? q.pendingQr : q.pendingPin;
+			const waiter = {
+				settled: false,
+				/** @param {RpcResult & { aborted?: boolean }} result */
+				settle: (result) => {
+					if (waiter.settled) return false;
+					waiter.settled = true;
+					pending.delete(waiter);
+					ctx.signal?.removeEventListener("abort", onAbort);
+					const outcome = result.aborted
+						? "aborted"
+						: result.exception ? "timeout" : "approved";
+					resolve(finish(result, outcome));
+					return true;
+				},
+			};
+			const onAbort = () => {
+				if (waiter.settled) return;
+				q.counts.aborted++;
+				if (ctx.logEntry) ctx.logEntry.aborted = true;
+				waiter.settle({ aborted: true });
+			};
+			pending.add(waiter);
+			ctx.signal?.addEventListener("abort", onAbort, { once: true });
+		});
 	}
 
 	/**
@@ -2101,8 +2355,10 @@ export class LegyMock {
 	// Returns { fields } for success (result struct NestedArray) or
 	// { exception: [code, reason] }.
 
-	/** @param {string} path @param {string} name @param {ThriftStruct} args @param {string} [authToken] @returns {RpcResult} */
-	#rpc(path, name, args, authToken) {
+	/** @param {string} path @param {string} name @param {ThriftStruct} args @param {string} [authToken]
+	 * @param {{ signal?: AbortSignal, logEntry?: Record<string, any> }} [ctx]
+	 * @returns {Promise<RpcResult & { aborted?: boolean }>} */
+	async #rpc(path, name, args, authToken, ctx) {
 		const S = this.state;
 		const arg1 = args?.[1] ?? {};
 		switch (name) {
@@ -2128,8 +2384,11 @@ export class LegyMock {
 							0,
 							[
 								[11, 1, `https://line.me/R/au/l/mock-qr-secure?session=${sessionId}`],
-								[8, 2, 12],
-								[8, 3, 1],
+								// longPollingMaxCount / IntervalSec: admin
+								// API (/__mock__/qr-login) can shrink these
+								// so QR expiry reproduces quickly.
+								[8, 2, S.qrLogin.longPollingMaxCount],
+								[8, 3, S.qrLogin.longPollingIntervalSec],
 								[11, 4, session.nonce ?? "mock-nonce"],
 							],
 						],
@@ -2137,10 +2396,15 @@ export class LegyMock {
 				};
 			}
 			case "checkQrCodeVerified":
+				// Default immediate approval; admin API can hold
+				// (manual) or expire (Timeout) the poll. See
+				// #checkQrLogin / POST /__mock__/qr-login.
+				return this.#checkQrLogin("qr", ctx);
 			case "checkPinCodeVerified":
-				// Mock approves immediately; the PIN is still shown by the
-				// client because verifyCertificate fails first (default).
-				return { fields: [[12, 0, [[2, 1, true]]]] };
+				// Same control via pinMode, immediate by default; the
+				// PIN is still shown by the client because
+				// verifyCertificate fails first (default).
+				return this.#checkQrLogin("pin", ctx);
 			case "verifyCertificate": {
 				const cert = arg1[2];
 				if (this.options.acceptQrCertificate || (cert && S.certificates.has(cert))) {
@@ -4138,7 +4402,15 @@ export class LegyMock {
 		const path = url.pathname.replace(/\/{2,}/g, "/");
 		const body = await readBody(req);
 		this.#log({ method: req.method, path });
+		// Client disconnect (e.g. QR-wait cancel) aborts held
+		// checkQrCodeVerified/checkPinCodeVerified waiters. res
+		// "close" fires on premature termination and after a normal
+		// response; aborting then is harmless (waiter already gone).
+		const abort = new AbortController();
+		res.on("close", () => abort.abort());
+		const ctx = { signal: abort.signal };
 		const send = (status, data, headers = {}) => {
+			if (res.destroyed || res.writableEnded) return;
 			res.writeHead(status, { server: "legy", ...headers });
 			res.end(data);
 		};
@@ -4204,7 +4476,7 @@ export class LegyMock {
 
 		if (req.method === "POST") {
 			if (path.startsWith("/mock-api/")) return this.#liffApi(req, path, body, sendJson);
-			if (path === "/enc") return this.#enc(req, body, send);
+			if (path === "/enc") return this.#enc(req, body, send, ctx);
 			if (path === "/CA5" || path === "/ECA5") return this.#compactMessage(req, path, body, send);
 			if (path.startsWith("/oa/")) {
 				// Album media download (linejs downloadPhoto): POST with
@@ -4215,7 +4487,7 @@ export class LegyMock {
 				return this.#obsUpload(req, path, body, send);
 			}
 			// Thrift RPC on any other path (legy service paths).
-			return this.#thriftRpc(req, path, body, send);
+			return this.#thriftRpc(req, path, body, send, undefined, ctx);
 		}
 
 		if (req.method === "OPTIONS") {
@@ -4257,8 +4529,38 @@ export class LegyMock {
 		return sendJson(404, { message: "mock: unknown LIFF api" });
 	}
 
-	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send @param {string} [authTokenOverride] */
-	#thriftRpc(req, path, body, send, authTokenOverride) {
+	/** RPC dispatch + request log. Held QR/PIN checks log at start
+	 * (so /__mock__/requests shows the poll and its pending state
+	 * while waiting) and record outcome/aborted in the same entry;
+	 * other RPCs log on completion as before.
+	 * @param {string} path @param {string} name @param {ThriftStruct} data
+	 * @param {string} [authToken]
+	 * @param {{ signal?: AbortSignal }} [ctx] @param {string} [encPath]
+	 * @returns {Promise<RpcResult & { aborted?: boolean }>} */
+	async #dispatchRpc(path, name, data, authToken, ctx, encPath) {
+		if (name === "checkQrCodeVerified" || name === "checkPinCodeVerified") {
+			const logEntry = this.#logEntry({
+				...(encPath ? { enc: encPath } : {}),
+				rpc: name,
+				path,
+				pending: true,
+			});
+			return this.#rpc(path, name, data, authToken, { signal: ctx?.signal, logEntry });
+		}
+		const result = await this.#rpc(path, name, data, authToken, ctx);
+		this.#log({
+			...(encPath ? { enc: encPath } : {}),
+			rpc: name,
+			path,
+			exception: result.exception?.[1],
+			...this.#rpcLogSummary(name, data),
+		});
+		return result;
+	}
+
+	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send @param {string} [authTokenOverride]
+	 * @param {{ signal?: AbortSignal }} [ctx] */
+	async #thriftRpc(req, path, body, send, authTokenOverride, ctx) {
 		let parsed;
 		try {
 			parsed = readMessage(body);
@@ -4266,8 +4568,8 @@ export class LegyMock {
 			return send(400, "");
 		}
 		const authToken = authTokenOverride ?? headerValue(req.headers["x-line-access"]);
-		const result = this.#rpc(path, parsed.name, parsed.data, authToken);
-		this.#log({ rpc: parsed.name, path, exception: result.exception?.[1], ...this.#rpcLogSummary(parsed.name, parsed.data) });
+		const result = await this.#dispatchRpc(path, parsed.name, parsed.data, authToken, ctx);
+		if (result.aborted) return; // client disconnected while held
 		/** @type {NestedArray} */
 		const fields = result.exception
 			? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
@@ -4277,8 +4579,9 @@ export class LegyMock {
 		});
 	}
 
-	/** @param {import("node:http").IncomingMessage} req @param {Buffer} body @param {SendFn} send */
-	#enc(req, body, send) {
+	/** @param {import("node:http").IncomingMessage} req @param {Buffer} body @param {SendFn} send
+	 * @param {{ signal?: AbortSignal }} [ctx] */
+	async #enc(req, body, send, ctx) {
 		const decrypted = decryptLegyRequest({
 			privateKeyPem: this.legyKeys.privateKeyPem,
 			xLcs: headerValue(req.headers["x-lcs"]),
@@ -4297,8 +4600,10 @@ export class LegyMock {
 		} catch {
 			return send(400, "");
 		}
-		const result = this.#rpc(innerPath, parsed.name, parsed.data, decrypted.accessToken);
-		this.#log({ enc: innerPath, rpc: parsed.name, exception: result.exception?.[1], ...this.#rpcLogSummary(parsed.name, parsed.data) });
+		const result = await this.#dispatchRpc(
+			innerPath, parsed.name, parsed.data, decrypted.accessToken, ctx, innerPath,
+		);
+		if (result.aborted) return; // client disconnected while held
 		/** @type {NestedArray} */
 		const fields = result.exception
 			? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
@@ -5548,6 +5853,7 @@ export class LegyMock {
 				})),
 				notificationSettings: Object.fromEntries(S.notificationSettings),
 				liffShares: S.liffShares,
+				qrLogin: this.#qrLoginSummary(),
 				// Summary only: token values are never exposed.
 				encryptedAccessTokens: {
 					ttlSeconds: S.encryptedAccessTokenTtlSeconds,
@@ -5647,6 +5953,42 @@ export class LegyMock {
 			} catch (err) {
 				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
 			}
+		}
+		// QR login control: mode/pinMode immediate (default) /
+		// manual (hold check RPC until approve) / expired (Timeout
+		// exception per poll), plus createQrCodeForSecure polling
+		// budget. reset restores defaults and releases held checks.
+		if (req.method === "GET" && path === "/__mock__/qr-login") {
+			return sendJson(200, { ok: true, ...this.#qrLoginSummary() });
+		}
+		if (req.method === "POST" && path === "/__mock__/qr-login") {
+			let input = {};
+			try {
+				input = JSON.parse(body.toString() || "{}");
+			} catch {
+				return sendJson(400, { ok: false, error: "invalid JSON body" });
+			}
+			try {
+				return sendJson(200, { ok: true, ...this.setQrLoginControl(input) });
+			} catch (err) {
+				return sendJson(400, { ok: false, error: String(err?.message ?? err) });
+			}
+		}
+		if (req.method === "POST" && path === "/__mock__/qr-login/approve") {
+			// { target?: "qr" | "pin" | "both" } (default both):
+			// release held checks; with none held, arm the next one.
+			let input = {};
+			try {
+				input = JSON.parse(body.toString() || "{}");
+			} catch {
+				return sendJson(400, { ok: false, error: "invalid JSON body" });
+			}
+			const target = input.target ?? "both";
+			if (!["qr", "pin", "both"].includes(target)) {
+				return sendJson(400, { ok: false, error: 'target must be "qr", "pin" or "both"' });
+			}
+			const { released } = this.approveQrLogin(target);
+			return sendJson(200, { ok: true, released, ...this.#qrLoginSummary() });
 		}
 		if (req.method === "POST" && path === "/__mock__/force-refresh") {
 			S.forceRefreshArmed = true;

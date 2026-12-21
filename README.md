@@ -397,6 +397,36 @@ POST /__mock__/inject-square-read { from?, to?, messageId? }
                                 messageId省略時は最新メッセージまで。
                                 対象メッセージの readCount も増える）
 POST /__mock__/force-refresh    次の/S4で MUST_REFRESH_V3_TOKEN を1回返す
+GET  /__mock__/qr-login         QRログイン制御の現在値
+                                { mode, pinMode, longPollingMaxCount,
+                                longPollingIntervalSec, pending:{qr,pin},
+                                armed:{qr,pin}, counts:{checkQrCodeVerified,
+                                checkPinCodeVerified, aborted} }
+                                （stateにも qrLogin として入る）
+POST /__mock__/qr-login         { mode?, pinMode?, longPollingMaxCount?,
+                                longPollingIntervalSec? }
+                                mode/pinMode は checkQrCodeVerified /
+                                checkPinCodeVerified の承認方式:
+                                "immediate"（既定、即承認）/ "manual"
+                                （approveまで保留）/ "expired"（毎回
+                                Timeout例外 status=408。linejsは
+                                longPollingMaxCount 回で TimeoutError）。
+                                longPolling* は createQrCodeForSecure の
+                                戻り値（既定 12 / 1秒。小さくすると
+                                期限切れを速く再現できる。manual待ちは
+                                intervalSec を長めに）。nullで既定へ戻す。
+                                immediate/expired への切替は保留中チェックを
+                                それぞれ承認/Timeoutで解放する
+POST /__mock__/qr-login/approve { target?: "qr"|"pin"|"both" }（既定both）
+                                保留中チェックを承認して解放。保留が無い
+                                場合は次のチェック1回分を武装（armed）する
+                                （QR読み取り待ち中断・期限切れ再発行QA用。
+                                中断時は保留が消え、requestsログの該当行に
+                                outcome:"aborted" / aborted:true が残る。
+                                通常時も outcome は immediate/approved/
+                                timeout、保留中は pending:true）。
+                                reset で制御状態も初期化され、保留中
+                                チェックは Timeout で解放される
 GET  /__mock__/encrypted-access-tokens
                                 { ttlSeconds, issueCount, issued[] }
                                 （issuedは featureType/issuedAt/ttlSeconds/
