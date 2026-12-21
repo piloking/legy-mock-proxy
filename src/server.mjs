@@ -3494,9 +3494,10 @@ export class LegyMock {
 
 	/** Note post in the measured real shape (group + Square).
 	 * contents.text is
-	 * omitted when empty (media-only note). With detail, comments and
-	 * statisticInfo are embedded (post/get's result.feed.post);
-	 * list/create/update/like omit them.
+	 * omitted when empty (media-only note). additionalContents (URL
+	 * preview) sits at post level in both list and detail. With
+	 * detail, comments and statisticInfo are embedded (post/get's
+	 * result.feed.post); list/create/update/like omit them.
 	 * @param {MockNote} note @param {{ detail?: boolean }} [opts]
 	 * @returns {NotePostWireDto} */
 	#notePostWire(note, { detail = false } = {}) {
@@ -3529,6 +3530,16 @@ export class LegyMock {
 					obsNamespace: m.obsNamespace,
 				})),
 			},
+			...(note.additionalContents
+				? {
+						additionalContents: {
+							title: note.additionalContents.title,
+							main: note.additionalContents.main,
+							sub: note.additionalContents.sub,
+							url: { ...note.additionalContents.url },
+						},
+					}
+				: {}),
 			...(detail
 				? {
 						comments: [...note.comments]

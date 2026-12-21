@@ -181,6 +181,18 @@
  */
 
 /**
+ * Note URL preview (post.additionalContents on the wire; measured
+ * real JSON shape, anonymized). title/main/sub are the preview
+ * title, description, and host name.
+ * @typedef {object} MockNoteAdditionalContents
+ * @property {string} title
+ * @property {string} main
+ * @property {string} sub
+ * @property {{ type: string, targetUrl: string,
+ *   marketUrl: string }} url
+ */
+
+/**
  * Note (internal). likedBy/comments are mock state; the REST layer
  * derives likeCount / liked / commentCount from them. text may be
  * "" for a media-only note.
@@ -197,6 +209,8 @@
  * @property {MockNoteMedia[]} [media] group note contents.media
  * @property {string} [mediaDisplayType] contents.contentsStyle
  *   .mediaStyle.displayType, echoed when sent on create/update
+ * @property {MockNoteAdditionalContents} [additionalContents]
+ *   URL preview, emitted as post.additionalContents
  */
 
 /**
@@ -271,6 +285,8 @@
  * @property {{ text?: string,
  *   contentsStyle: { mediaStyle: { displayType: string } },
  *   media: NoteMediaWireDto[] }} contents
+ * @property {MockNoteAdditionalContents} [additionalContents]
+ *   URL preview (post level, sibling of contents)
  * @property {NoteCommentWireDto[]} [comments]
  * @property {{ contentType: number }} [statisticInfo]
  */

@@ -344,7 +344,9 @@ function seedSquares() {
 // mid (homeId = SQUARE_MID), not a square chat. Internal shape carries likedBy /
 // comments; the REST layer derives likeCount / liked / commentCount.
 // Group note 5 is media-only (text ""), so list/detail reproduce a
-// note with no body text; its media values are dummies.
+// note with no body text; its media values are dummies. Group note
+// 6 carries a URL preview (post.additionalContents) and group note
+// 7 a 200-char no-space first line, for list/detail overflow QA.
 /** @returns {import("./types.mjs").MockNote[]} */
 function seedNotes() {
 	const [hana, ken] = FRIENDS;
@@ -379,6 +381,10 @@ function seedNotes() {
 		text,
 		createdAt: T0 + n * 1800000,
 	});
+	// 200 chars, no spaces/newlines: list-title overflow QA (note 7).
+	const longTitle =
+		"https://example.com/" +
+		"abcdefghijklmnopqrstuvwxyz0123456789".repeat(5);
 	return [
 		note(1, GROUP_MID, "グループノートのサンプル\n\nグループnoteの表示確認用本文です。", hana.mid, hana.displayName, {
 			likedBy: [SELF_MID, ken.mid],
@@ -411,6 +417,32 @@ function seedNotes() {
 				},
 			],
 		}),
+		note(
+			6,
+			GROUP_MID,
+			"リンク共有（モック）\n\nこの記事が参考になります https://example.com/article",
+			hana.mid,
+			hana.displayName,
+			{
+				additionalContents: {
+					title: "Example Page Title",
+					main: "Example description text for the linked page.",
+					sub: "example.com",
+					url: {
+						type: "WEB",
+						targetUrl: "https://example.com/article",
+						marketUrl: "",
+					},
+				},
+			},
+		),
+		note(
+			7,
+			GROUP_MID,
+			`${longTitle}\n\n長タイトル貫通確認用の本文です。`,
+			ken.mid,
+			ken.displayName,
+		),
 	];
 }
 

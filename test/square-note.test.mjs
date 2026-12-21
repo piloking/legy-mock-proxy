@@ -387,8 +387,9 @@ test("note REST: channel token, group real-shape CRUD, square APK-form CRUD", as
 	const noteToken = note.channelAccessToken;
 	const squareToken = square.channelAccessToken;
 
-	// Group seed list (measured real shape, newest first). The
-	// newest seed is media-only: no contents.text.
+	// Group seed list (measured real shape, newest first): long
+	// title, URL preview, media-only (no contents.text), then the
+	// two plain text seeds.
 	const group = await noteFetch(
 		`/ext/note/nt/api/v57/post/list.json?homeId=${GROUP_MID}&sourceType=GROUPHOME&likeLimit=10&commentLimit=10&showVideoPostsOnly=false&postLimit=20`,
 		{ token: noteToken },
@@ -397,8 +398,30 @@ test("note REST: channel token, group real-shape CRUD, square APK-form CRUD", as
 	assert.equal(group.json.code, 0);
 	assert.equal(group.json.message, "success");
 	assert.equal(group.json.result.homeInfo.homeId, GROUP_MID);
-	assert.equal(group.json.result.posts.length, 3);
-	const mediaSeed = group.json.result.posts[0].post;
+	assert.equal(group.json.result.posts.length, 5);
+	const longSeed = group.json.result.posts[0].post;
+	assert.equal(longSeed.postInfo.postId, "mock-note-7");
+	const [longTitle, , longBody] = longSeed.contents.text.split("\n");
+	assert.equal(longTitle.length, 200);
+	assert.doesNotMatch(longTitle, /\s/);
+	assert.match(longTitle, /^https:\/\/example\.com\/[a-z0-9]+$/);
+	assert.equal(longBody, "長タイトル貫通確認用の本文です。");
+	assert.equal(longSeed.additionalContents, undefined);
+	const urlSeed = group.json.result.posts[1].post;
+	assert.equal(urlSeed.postInfo.postId, "mock-note-6");
+	assert.match(urlSeed.contents.text, /https:\/\/example\.com\/article/);
+	const urlPreview = {
+		title: "Example Page Title",
+		main: "Example description text for the linked page.",
+		sub: "example.com",
+		url: {
+			type: "WEB",
+			targetUrl: "https://example.com/article",
+			marketUrl: "",
+		},
+	};
+	assert.deepEqual(urlSeed.additionalContents, urlPreview);
+	const mediaSeed = group.json.result.posts[2].post;
 	assert.equal(mediaSeed.postInfo.postId, "mock-note-5");
 	assert.equal(mediaSeed.postInfo.homeId, GROUP_MID);
 	assert.equal(mediaSeed.postInfo.likeCount, 1);
@@ -432,7 +455,8 @@ test("note REST: channel token, group real-shape CRUD, square APK-form CRUD", as
 	]);
 	assert.equal(mediaSeed.comments, undefined, "list posts embed no comments");
 	assert.equal(mediaSeed.statisticInfo, undefined);
-	const seed0 = group.json.result.posts[1].post;
+	assert.equal(mediaSeed.additionalContents, undefined);
+	const seed0 = group.json.result.posts[3].post;
 	assert.equal(seed0.contents.text, "議事メモ（モック）\n\n決まったこと: note mock は REST JSON。");
 	assert.equal(seed0.postInfo.homeId, GROUP_MID);
 	assert.equal(seed0.postInfo.likeCount, 1);
@@ -440,7 +464,7 @@ test("note REST: channel token, group real-shape CRUD, square APK-form CRUD", as
 	assert.equal(seed0.postInfo.commentCount, 1);
 	assert.equal(seed0.userInfo.nickname, "モック 自分");
 	assert.equal(seed0.userInfo.writerMid, seed0.userInfo.mid);
-	const seed1 = group.json.result.posts[2].post;
+	const seed1 = group.json.result.posts[4].post;
 	assert.equal(seed1.postInfo.likeCount, 2);
 	assert.equal(seed1.postInfo.liked, true);
 	assert.equal(seed1.postInfo.commentCount, 1);
@@ -474,6 +498,18 @@ test("note REST: channel token, group real-shape CRUD, square APK-form CRUD", as
 		userValid: true,
 		writerMid: FRIENDS[0].mid,
 	});
+
+	// Group detail also carries the URL preview at post level.
+	const urlGot = await noteFetch(
+		`/ext/note/nt/api/v57/post/get.json?homeId=${GROUP_MID}&postId=mock-note-6`,
+		{ token: noteToken },
+	);
+	assert.equal(urlGot.status, 200);
+	assert.deepEqual(urlGot.json.result.feed.post.additionalContents, urlPreview);
+	assert.match(
+		urlGot.json.result.feed.post.contents.text,
+		/https:\/\/example\.com\/article/,
+	);
 
 	// Empty home: homeInfo only, posts omitted (measured shape).
 	const empty = await noteFetch(
