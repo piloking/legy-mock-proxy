@@ -197,6 +197,24 @@
  * @property {MockSquareMember} [squareMember] snapshot for (11) / (4)
  * @property {boolean} [sayGoodbye] for NOTIFIED_LEAVE_SQUARE_CHAT (4)
  * @property {string} [requestMemberName] for NOTIFICATION_JOIN_REQUEST (21)
+ * @property {number} [announcementSeq] for NOTIFIED_UPDATE_SQUARE_CHAT_ANNOUNCEMENT (37)
+ */
+
+/**
+ * Internal announcement entry (Talk ChatRoomAnnouncement /
+ * SquareChatAnnouncement share this shape; Talk ignores
+ * messageId/senderMid, Square ignores displayFields/link).
+ * @typedef {object} MockAnnouncement
+ * @property {number} seq announcementSeq
+ * @property {number} type announcement type (0 = MESSAGE / TEXT_MESSAGE)
+ * @property {string} text
+ * @property {string} creatorMid Talk creatorMid / Square creator
+ * @property {number} createdTime epoch ms
+ * @property {number} [displayFields] Talk contents.displayFields
+ * @property {string} [link] Talk contents.link
+ * @property {string} [thumbnail] Talk contents.thumbnail
+ * @property {string} [messageId] Square text-message contents
+ * @property {string} [senderMid] Square senderSquareMemberMid
  */
 
 /**

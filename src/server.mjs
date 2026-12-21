@@ -8,7 +8,11 @@
 //   token refresh, profile attributes, group invite/leave/ticket.
 //   Square RPC on /SQ1 (joined squares/chats, members, member admin
 //   update/search/approve/reject, leave, create/invite/join/ticket,
-//   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend),
+//   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend,
+//   announcements get/create/delete), Talk announcements
+//   (get/create/removeChatRoomAnnouncement) likewise, with
+//   RECEIVE_ANNOUNCEMENT (30) / NOTIFIED_UPDATE_SQUARE_CHAT_
+//   ANNOUNCEMENT (37) pushed on create/delete,
 //   SquareBot getSquareBot on /BP1 (seed v-prefix bot in メイン雑談,
 //   NOTIFIED_ADD_BOT in the fetchMyEvents bootstrap) and channel-token
 //   issue on /CH4 are included.
@@ -87,6 +91,7 @@ import {
 /** @typedef {import("./types.mjs").MockSquareMember} MockSquareMember */
 /** @typedef {import("./types.mjs").MockSquareBot} MockSquareBot */
 /** @typedef {import("./types.mjs").MockSquareEvent} MockSquareEvent */
+/** @typedef {import("./types.mjs").MockAnnouncement} MockAnnouncement */
 /** @typedef {import("./types.mjs").MockNote} MockNote */
 /** @typedef {import("./types.mjs").MockNoteComment} MockNoteComment */
 /** @typedef {import("./types.mjs").NoteDto} NoteDto */
@@ -153,6 +158,8 @@ import {
  *   squareMemberSeq: number,
  *   joinTokens: Map<string, string>,
  *   joinTokenSeq: number,
+ *   announcements: Map<string, MockAnnouncement[]>,
+ *   announcementSeq: number,
  *   qrLogin: QrLoginControl,
  * }} MockState
  *
@@ -278,6 +285,9 @@ const SQUARE_METHODS = new Set([
 	"findSquareByInvitationTicket",
 	"getSquareAuthority",
 	"getSquareEmid",
+	"getSquareChatAnnouncements",
+	"createSquareChatAnnouncement",
+	"deleteSquareChatAnnouncement",
 ]);
 const CHANNEL_METHODS = new Set(["issueChannelToken", "approveChannelAndIssueChannelToken"]);
 // SquareBotService (/BP1): getSquareBot only.
@@ -502,8 +512,42 @@ export class LegyMock {
 			// Single-use: joinSquare consumes the token it accepts.
 			joinTokens: new Map(),
 			joinTokenSeq: 0,
+			// Announcements by chatMid (Talk group/room + SquareChat
+			// share the map; mids do not collide). Seeded below with
+			// one Talk group + one SquareChat announcement.
+			announcements: new Map(),
+			announcementSeq: 0,
 			qrLogin: defaultQrLoginControl(),
 		};
+		// Announcement seed: announce one existing seed message in
+		// the Talk group and in the main SquareChat, so banner/list
+		// display is exercisable without a create first.
+		const seedTalkMessage = seed.messages.find(
+			(m) => m.toType === 2 && m.text === "グループトークのモックです",
+		);
+		if (seedTalkMessage) {
+			this.state.announcements.set(seedTalkMessage.to, [{
+				seq: ++this.state.announcementSeq,
+				type: 0, // MESSAGE
+				text: seedTalkMessage.text,
+				creatorMid: seedTalkMessage.from,
+				createdTime: seedTalkMessage.createdTime,
+			}]);
+		}
+		const seedSquareMessage = seed.squareMessages.find(
+			(m) => m.text === "スクエアのメイン雑談です。よろしく！",
+		);
+		if (seedSquareMessage) {
+			this.state.announcements.set(seedSquareMessage.to, [{
+				seq: ++this.state.announcementSeq,
+				type: 0, // TEXT_MESSAGE
+				text: seedSquareMessage.text,
+				creatorMid: seedSquareMessage.from,
+				createdTime: seedSquareMessage.createdTime,
+				messageId: seedSquareMessage.id,
+				senderMid: seedSquareMessage.from,
+			}]);
+		}
 		// Bootstrap only for Squares/chats self has joined: the
 		// joinable seed Square must not reconstruct as joined.
 		for (const sq of this.#joinedSquares()) {
@@ -1668,6 +1712,46 @@ export class LegyMock {
 		];
 	}
 
+	/** ChatRoomAnnouncement { 1: announcementSeq, 2: type,
+	 * 3: contents { 1: displayFields, 2: text, 3: link,
+	 * 4: thumbnail }, 4: creatorMid, 5: createdTime }
+	 * (line-26.18.2.thrift).
+	 * @param {MockAnnouncement} a @returns {NestedArray} */
+	#talkAnnouncementFields(a) {
+		return [
+			[10, 1, a.seq],
+			[8, 2, a.type],
+			[12, 3, [
+				[8, 1, a.displayFields],
+				[11, 2, a.text],
+				[11, 3, a.link],
+				[11, 4, a.thumbnail],
+			]],
+			[11, 4, a.creatorMid],
+			[10, 5, a.createdTime],
+		];
+	}
+
+	/** SquareChatAnnouncement { 1: announcementSeq, 2: type,
+	 * 3: contents { 1: textMessageAnnouncementContents {
+	 * 1: messageId, 2: text, 3: senderSquareMemberMid,
+	 * 4: createdAt } }, 4: createdAt, 5: creator }.
+	 * @param {MockAnnouncement} a @returns {NestedArray} */
+	#squareAnnouncementFields(a) {
+		return [
+			[10, 1, a.seq],
+			[8, 2, a.type],
+			[12, 3, [[12, 1, [
+				[11, 1, a.messageId],
+				[11, 2, a.text],
+				[11, 3, a.senderMid],
+				[10, 4, a.createdTime],
+			]]]],
+			[10, 4, a.createdTime],
+			[11, 5, a.creatorMid],
+		];
+	}
+
 	/** @param {MockOperation} op @returns {NestedArray} */
 	#operationFields(op) {
 		return [
@@ -2171,6 +2255,19 @@ export class LegyMock {
 				];
 				break;
 			}
+			case 37: // NOTIFIED_UPDATE_SQUARE_CHAT_ANNOUNCEMENT -> fid 37
+				// { squareChatMid, announcementSeq } only.
+				payload = [
+					[
+						12,
+						37,
+						[
+							[11, 1, ev.squareChatMid],
+							[10, 2, ev.announcementSeq],
+						],
+					],
+				];
+				break;
 			case 41: // MUTATE_MESSAGE -> fid 41 (react / edit reflection)
 				payload = [
 					[
@@ -2932,6 +3029,62 @@ export class LegyMock {
 					type: 65, // NOTIFIED_DESTROY_MESSAGE
 					param1: this.#talkChatMidOf(message),
 					param2: message.id,
+				});
+				return { fields: [] };
+			}
+			case "getChatRoomAnnouncements": {
+				// args: 2 chatRoomMid (fid 1 unused) ->
+				// list<ChatRoomAnnouncement>
+				const list = S.announcements.get(args?.[2]) ?? [];
+				return {
+					fields: [[15, 0, [12, list.map((a) => this.#talkAnnouncementFields(a))]]],
+				};
+			}
+			case "createChatRoomAnnouncement": {
+				// args: 1 reqSeq, 2 chatRoomMid, 3 type,
+				// 4 contents { 1 displayFields, 2 text, 3 link,
+				// 4 thumbnail, 5 contentMetadata }
+				const chatMid = args?.[2];
+				const contents = args?.[4] ?? {};
+				const announcement = {
+					seq: ++S.announcementSeq,
+					type: args?.[3] ?? 0,
+					text: contents[2] ?? "",
+					creatorMid: SELF_MID,
+					createdTime: Date.now(),
+					displayFields: contents[1],
+					link: contents[3],
+					thumbnail: contents[4],
+				};
+				S.announcements.set(chatMid, [
+					...(S.announcements.get(chatMid) ?? []),
+					announcement,
+				]);
+				// RECEIVE_ANNOUNCEMENT (30): param1 = chatMid,
+				// param2 = announcementSeq, param3 = creator mid
+				// (param2/3 form unverified against the real server).
+				this.#pushOperation({
+					type: 30,
+					param1: chatMid,
+					param2: String(announcement.seq),
+					param3: SELF_MID,
+				});
+				return { fields: [[12, 0, this.#talkAnnouncementFields(announcement)]] };
+			}
+			case "removeChatRoomAnnouncement": {
+				// args: 1 reqSeq, 2 chatRoomMid, 3 announcementSeq
+				const chatMid = args?.[2];
+				const seq = Number(args?.[3]);
+				const list = S.announcements.get(chatMid) ?? [];
+				if (!list.some((a) => a.seq === seq)) {
+					return { exception: [64, "mock: announcement not found"] };
+				}
+				S.announcements.set(chatMid, list.filter((a) => a.seq !== seq));
+				this.#pushOperation({
+					type: 30, // RECEIVE_ANNOUNCEMENT (removal likewise)
+					param1: chatMid,
+					param2: String(seq),
+					param3: SELF_MID,
 				});
 				return { fields: [] };
 			}
@@ -3887,6 +4040,67 @@ export class LegyMock {
 				return {
 					fields: [[12, 0, [[12, 1, this.#squareMessageFields(message)]]]],
 				};
+			}
+			case "getSquareChatAnnouncements": {
+				// req { 2: squareChatMid } ->
+				// GetSquareChatAnnouncementsResponse { 1: announcements }
+				const list = S.announcements.get(req[2]) ?? [];
+				return {
+					fields: [[12, 0, [[15, 1, [12, list.map((a) => this.#squareAnnouncementFields(a))]]]]],
+				};
+			}
+			case "createSquareChatAnnouncement": {
+				// req { 1: reqSeq, 2: squareChatMid,
+				// 3: squareChatAnnouncement { 1: announcementSeq,
+				// 2: type, 3: contents { 1: textMessage... {
+				// 1: messageId, 2: text, 3: senderSquareMemberMid,
+				// 4: createdAt } }, 4: createdAt, 5: creator } }
+				const chat = this.#squareChatOf(req[2]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				const inner = req[3] ?? {};
+				const contents = inner[3]?.[1] ?? {};
+				const self = this.#selfSquareMember(chat.squareMid);
+				const announcement = {
+					seq: ++S.announcementSeq,
+					type: inner[2] ?? 0,
+					text: contents[2] ?? "",
+					creatorMid: inner[5] ?? self?.squareMemberMid ?? SELF_MID,
+					createdTime: Number(inner[4] ?? contents[4] ?? Date.now()),
+					messageId: contents[1],
+					senderMid: contents[3],
+				};
+				S.announcements.set(chat.squareChatMid, [
+					...(S.announcements.get(chat.squareChatMid) ?? []),
+					announcement,
+				]);
+				this.#pushSquareEvent({
+					type: 37, // NOTIFIED_UPDATE_SQUARE_CHAT_ANNOUNCEMENT
+					squareChatMid: chat.squareChatMid,
+					announcementSeq: announcement.seq,
+				});
+				return {
+					fields: [[12, 0, [[12, 1, this.#squareAnnouncementFields(announcement)]]]],
+				};
+			}
+			case "deleteSquareChatAnnouncement": {
+				// req { 2: squareChatMid, 3: announcementSeq }
+				const chat = this.#squareChatOf(req[2]);
+				if (!chat) return this.#squareException(404, "mock: square chat not found");
+				const seq = Number(req[3]);
+				const list = S.announcements.get(chat.squareChatMid) ?? [];
+				if (!list.some((a) => a.seq === seq)) {
+					return this.#squareException(404, "mock: announcement not found");
+				}
+				S.announcements.set(
+					chat.squareChatMid,
+					list.filter((a) => a.seq !== seq),
+				);
+				this.#pushSquareEvent({
+					type: 37, // NOTIFIED_UPDATE_SQUARE_CHAT_ANNOUNCEMENT
+					squareChatMid: chat.squareChatMid,
+					announcementSeq: seq,
+				});
+				return { fields: [[12, 0, []]] }; // empty response struct
 			}
 			case "markAsRead": {
 				const chat = this.#squareChatOf(req[2]);
