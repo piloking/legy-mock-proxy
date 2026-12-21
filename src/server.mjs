@@ -145,6 +145,8 @@ import {
  *   notificationSettings: Map<string, boolean>,
  *   ticketSeq: number,
  *   squareMemberSeq: number,
+ *   joinTokens: Map<string, string>,
+ *   joinTokenSeq: number,
  * }} MockState
  */
 
@@ -248,6 +250,7 @@ const SQUARE_METHODS = new Set([
 	"getInvitationTicketUrl",
 	"inviteToSquare",
 	"joinSquare",
+	"checkJoinCode",
 	"findSquareByInvitationTicketV2",
 	"findSquareByInvitationTicket",
 	"getSquareAuthority",
@@ -439,6 +442,10 @@ export class LegyMock {
 			notificationSettings: new Map(),
 			ticketSeq: 1,
 			squareMemberSeq: 400,
+			// checkJoinCode-issued joinTokens: token -> squareMid.
+			// Single-use: joinSquare consumes the token it accepts.
+			joinTokens: new Map(),
+			joinTokenSeq: 0,
 		};
 		// Bootstrap only for Squares/chats self has joined: the
 		// joinable seed Square must not reconstruct as joined.
@@ -1419,6 +1426,25 @@ export class LegyMock {
 
 	/** @param {MockSquare} sq @returns {NestedArray} */
 	#squareFields(sq) {
+		// joinMethod { 1: type (0 NONE / 1 APPROVAL / 2 CODE),
+		// 2: value { 1: approvalValue { 1: message },
+		//            2: codeValue { 1: code } } }.
+		// The approval question is shown to applicants, so it is
+		// always on the wire; the join code is a management-side
+		// secret, so codeValue is only sent when self is a joined
+		// ADMIN/CO_ADMIN of the Square (real-server stripping is
+		// unverified; the ticket preview must not leak the code).
+		const joinMethodType = sq.joinMethodType ?? 0;
+		const selfMember = this.#selfSquareMember(sq.mid);
+		const canSeeJoinCode = !!selfMember
+			&& (selfMember.membershipState ?? 2) === 2
+			&& [1, 2].includes(selfMember.role ?? 10);
+		/** @type {NestedArray | undefined} */
+		const joinMethodValue = joinMethodType === 1 && sq.joinApprovalMessage
+			? [[12, 1, [[11, 1, sq.joinApprovalMessage]]]]
+			: joinMethodType === 2 && sq.joinCode && canSeeJoinCode
+				? [[12, 2, [[11, 1, sq.joinCode]]]]
+				: undefined;
 		return [
 			[11, 1, sq.mid],
 			[11, 2, sq.name],
@@ -1433,13 +1459,9 @@ export class LegyMock {
 			[2, 11, sq.ableToUseInvitationTicket ?? true],
 			[8, 12, sq.state ?? 0], // SquareState.ALIVE
 			[15, 13, [8, []]],
-			// joinMethod { 1: type (0 NONE / 1 APPROVAL / 2 CODE),
-			// 2: value { 1: approvalValue { 1: message } } }
 			[12, 14, [
-				[8, 1, sq.joinMethodType ?? 0],
-				[12, 2, sq.joinApprovalMessage
-					? [[12, 1, [[11, 1, sq.joinApprovalMessage]]]]
-					: undefined],
+				[8, 1, joinMethodType],
+				[12, 2, joinMethodValue],
 			]],
 			[8, 15, 1], // adultOnly = BooleanState.OFF
 			[15, 16, [11, []]],
@@ -3889,16 +3911,33 @@ export class LegyMock {
 			case "joinSquare": {
 				// { 2: squareMid, 3: member { 2: squareMid,
 				// 3: displayName }, 4: squareChatMid,
-				// 5: joinValue { 1: approvalValue { 1: message } },
+				// 5: joinValue { 1: approvalValue { 1: message },
+				// 2: codeValue { 1: code } },
 				// 6: claimAdult } -> JoinSquareResponse (fids 1-9).
-				// APPROVAL joinMethod lands in JOIN_REQUESTED, else JOINED.
+				// NONE -> JOINED. APPROVAL -> JOIN_REQUESTED with
+				// the applicant answer in joinMessage. CODE -> JOINED
+				// only when codeValue.code is a checkJoinCode-issued
+				// joinToken for this Square (single-use, consumed
+				// here) or the Square's join code itself; anything
+				// else is FORBIDDEN and creates no member. An
+				// already-JOINED member re-joining skips the check.
 				const sq = this.#squareOf(req[2] ?? req[3]?.[2]);
 				if (!sq) return this.#squareException(404, "mock: square not found");
 				let self = this.#selfSquareMember(sq.mid);
 				if (self && (self.membershipState ?? 2) === 6) {
 					return this.#squareException(403, "mock: BANNED member cannot join");
 				}
-				const approval = (sq.joinMethodType ?? 0) === 1;
+				const joinMethodType = sq.joinMethodType ?? 0;
+				const approval = joinMethodType === 1;
+				if (joinMethodType === 2 && (self?.membershipState ?? 0) !== 2) {
+					const code = req[5]?.[2]?.[1];
+					const tokenOk = typeof code === "string"
+						&& S.joinTokens.get(code) === sq.mid;
+					if (!tokenOk && code !== sq.joinCode) {
+						return this.#squareException(403, "mock: invalid join code");
+					}
+					if (tokenOk) S.joinTokens.delete(code);
+				}
 				if (!self) {
 					self = {
 						squareMemberMid: `p${(S.squareMemberSeq++).toString(16).padStart(32, "0")}`,
@@ -3966,6 +4005,21 @@ export class LegyMock {
 							: undefined],
 					]]],
 				};
+			}
+			case "checkJoinCode": {
+				// { 2: squareMid, 3: joinCode } -> { 1: joinToken }.
+				// Only a CODE joinMethod Square with a matching code
+				// issues a token; the token goes into joinSquare's
+				// joinValue.codeValue.code (inferred flow, §8.4).
+				const sq = this.#squareOf(req[2] ?? req[1]);
+				if (!sq) return this.#squareException(404, "mock: square not found");
+				if ((sq.joinMethodType ?? 0) !== 2 || !sq.joinCode
+					|| req[3] !== sq.joinCode) {
+					return this.#squareException(403, "mock: invalid join code");
+				}
+				const joinToken = `mock-join-token-${++S.joinTokenSeq}`;
+				S.joinTokens.set(joinToken, sq.mid);
+				return { fields: [[12, 0, [[11, 1, joinToken]]]] };
 			}
 			case "findSquareByInvitationTicketV2":
 			case "findSquareByInvitationTicket": {

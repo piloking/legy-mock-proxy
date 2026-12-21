@@ -189,7 +189,8 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   `sendMessage` / `markAsRead` / `reactToMessage` / `unsendMessage`
   （+ `getSquare` / `getSquareChat` / `getSquareMember` /
   `destroyMessage`）。seedは参加中Square 2件（`s...`）+ 招待ticket
-  から参加できる未参加Square 1件、SquareChat 参加中3件+未参加1件
+  から参加できる未参加Square 3件（joinMethod NONE/APPROVAL/CODE）、
+  SquareChat 参加中3件+未参加3件
   （`m...`、未読・既読数・リアクション付き履歴）、メンバーは自分含め
   `p...` の squareMemberMid。送信・既読・リアクション（MUTATE_MESSAGE）・
   取り消し（NOTIFIED_DESTROY_MESSAGE）は状態とイベントログに反映され、
@@ -218,6 +219,16 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   （参加中memberCountには数えない）。`getConfigurations` の
   configMap に `function.square.left_square_members_webview.scheme`
   （mock LIFF URL）を含む。
+- オープンチャット参加方式（joinMethod 3種）: ticket参加可能seedは
+  NONE `mock-square-ticket-joinable` / APPROVAL
+  `mock-square-ticket-approval`（質問文「参加理由を教えてください
+  （モック）」が `square.joinMethod.value.approvalValue.message` に
+  載り、`joinSquare` の回答は `joinMessage` に保存され
+  JOIN_REQUESTED）/ CODE `mock-square-ticket-code`（正コード
+  `mock-join-code`。プレビューにコード自体は載せず type のみ。
+  `checkJoinCode` が joinToken を発行し、`joinSquare` の
+  `codeValue.code` に joinToken（単回使用）か正コードで JOINED、
+  不正は FORBIDDEN）。
 - SquareBot RPC `/BP1`: `getSquareBot`（`{botMid}` →
   `{squareBot:{botMid,active,displayName,profileImageObsHash,
   iconType,lastModifiedAt,expiredIn}}`）。seed bot 1体

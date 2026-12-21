@@ -11,6 +11,14 @@ import { createHash } from "node:crypto";
 import { createLegyMock } from "../src/server.mjs";
 import { createMockFetch } from "../src/client-fetch.mjs";
 import {
+	APPROVAL_JOIN_QUESTION,
+	APPROVAL_SQUARE_CHAT_MID,
+	APPROVAL_SQUARE_MID,
+	APPROVAL_SQUARE_TICKET,
+	CODE_SQUARE_CHAT_MID,
+	CODE_SQUARE_JOIN_CODE,
+	CODE_SQUARE_MID,
+	CODE_SQUARE_TICKET,
 	FRIENDS,
 	GROUP_INVITATION_TICKET,
 	GROUP_MID,
@@ -555,4 +563,122 @@ test("OBS g2/member upload reflects into square member icon", async () => {
 	assert.equal(up.objHash, hash);
 	const member = await sq.getSquareMember({ squareMemberMid: SELF_SQUARE_MEMBER_MID });
 	assert.equal(member.squareMember.profileImageObsHash, hash);
+});
+
+test("joinMethod NONE/APPROVAL/CODE: ticket preview, approval answer, join code", async () => {
+	const client = await login();
+	const sq = client.base.square;
+	const find = (ticket) =>
+		sq.findSquareByInvitationTicketV2({ request: { invitationTicket: ticket } });
+
+	// NONE (existing joinable seed): type only, no value payload.
+	const none = await find(JOINABLE_SQUARE_TICKET);
+	assert.equal(none.square.joinMethod.type, "NONE");
+	assert.equal(none.square.joinMethod.value?.approvalValue, undefined);
+	assert.equal(none.square.joinMethod.value?.codeValue, undefined);
+
+	// APPROVAL: preview carries the admin question; joinSquare's
+	// approvalValue.message (the answer) lands in joinMessage and
+	// the member stays JOIN_REQUESTED (not joined, no chat member).
+	const approval = await find(APPROVAL_SQUARE_TICKET);
+	assert.equal(approval.square.mid, APPROVAL_SQUARE_MID);
+	assert.equal(approval.chat.squareChatMid, APPROVAL_SQUARE_CHAT_MID);
+	assert.equal(approval.myMembership, undefined);
+	assert.equal(approval.square.joinMethod.type, "APPROVAL");
+	assert.equal(
+		approval.square.joinMethod.value.approvalValue.message,
+		APPROVAL_JOIN_QUESTION,
+	);
+	const requested = await sq.joinSquare({
+		squareMid: APPROVAL_SQUARE_MID,
+		displayName: "申請 自分",
+		joinMessage: "参加理由の回答（モック）",
+	});
+	assert.equal(requested.squareMember.membershipState, "JOIN_REQUESTED");
+	assert.equal(requested.squareMember.joinMessage, "参加理由の回答（モック）");
+	assert.equal(requested.squareChatMember, undefined);
+	const approvalAfter = await find(APPROVAL_SQUARE_TICKET);
+	assert.equal(approvalAfter.myMembership.membershipState, "JOIN_REQUESTED");
+	assert.equal(
+		approvalAfter.myMembership.joinMessage,
+		"参加理由の回答（モック）",
+	);
+	const joined = await sq.getJoinedSquares({ limit: 100 });
+	assert.ok(!joined.squares.some((s) => s.mid === APPROVAL_SQUARE_MID));
+
+	// CODE: preview shows type CODE but not the code itself.
+	const code = await find(CODE_SQUARE_TICKET);
+	assert.equal(code.square.mid, CODE_SQUARE_MID);
+	assert.equal(code.chat.squareChatMid, CODE_SQUARE_CHAT_MID);
+	assert.equal(code.myMembership, undefined);
+	assert.equal(code.square.joinMethod.type, "CODE");
+	assert.equal(code.square.joinMethod.value?.codeValue?.code, undefined);
+
+	// checkJoinCode: wrong code / non-CODE square / unknown square.
+	await assert.rejects(
+		sq.checkJoinCode({
+			request: { squareMid: CODE_SQUARE_MID, joinCode: "wrong-code" },
+		}),
+		/FORBIDDEN|invalid join code/,
+	);
+	await assert.rejects(
+		sq.checkJoinCode({
+			request: { squareMid: JOINABLE_SQUARE_MID, joinCode: CODE_SQUARE_JOIN_CODE },
+		}),
+		/FORBIDDEN|invalid join code/,
+	);
+	await assert.rejects(
+		sq.checkJoinCode({
+			request: { squareMid: "s" + "f".repeat(32), joinCode: CODE_SQUARE_JOIN_CODE },
+		}),
+		/NOT_FOUND/,
+	);
+
+	// joinSquare without / with a wrong code is rejected and
+	// creates no member.
+	await assert.rejects(
+		sq.joinSquare({ squareMid: CODE_SQUARE_MID, displayName: "コード 自分" }),
+		/FORBIDDEN|invalid join code/,
+	);
+	await assert.rejects(
+		sq.joinSquare({
+			squareMid: CODE_SQUARE_MID,
+			displayName: "コード 自分",
+			passCode: "wrong-code",
+		}),
+		/FORBIDDEN|invalid join code/,
+	);
+	assert.equal((await find(CODE_SQUARE_TICKET)).myMembership, undefined);
+
+	// Correct code -> joinToken -> codeValue.code joins.
+	const checked = await sq.checkJoinCode({
+		request: { squareMid: CODE_SQUARE_MID, joinCode: CODE_SQUARE_JOIN_CODE },
+	});
+	assert.match(checked.joinToken, /^mock-join-token-/);
+	const codeJoined = await sq.joinSquare({
+		squareMid: CODE_SQUARE_MID,
+		displayName: "コード 自分",
+		passCode: checked.joinToken,
+	});
+	assert.equal(codeJoined.squareMember.membershipState, "JOINED");
+	assert.equal(codeJoined.squareChat.squareChatMid, CODE_SQUARE_CHAT_MID);
+	assert.ok(codeJoined.squareChatMember);
+
+	// The token is single-use: after leaving, replaying it fails,
+	// while the join code itself still joins directly.
+	await sq.leaveSquare({ request: { squareMid: CODE_SQUARE_MID } });
+	await assert.rejects(
+		sq.joinSquare({
+			squareMid: CODE_SQUARE_MID,
+			displayName: "コード 自分",
+			passCode: checked.joinToken,
+		}),
+		/FORBIDDEN|invalid join code/,
+	);
+	const directJoined = await sq.joinSquare({
+		squareMid: CODE_SQUARE_MID,
+		displayName: "コード 自分",
+		passCode: CODE_SQUARE_JOIN_CODE,
+	});
+	assert.equal(directJoined.squareMember.membershipState, "JOINED");
 });

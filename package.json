@@ -1,32 +1,32 @@
 {
-  "bin": {
-    "legy-mock-proxy": "./bin/legy-mock-proxy.mjs"
-  },
-  "description": "MITM proxy + mock LINE legy server: per-flow passthrough / rewrite / mock for rooted Android and linejs / linejs-app tests",
-  "engines": {
-    "node": ">=22.18.0"
-  },
-  "exports": {
-    ".": "./src/server.mjs",
-    "./client-fetch": "./src/client-fetch.mjs",
-    "./thrift": "./src/thrift.mjs",
-    "./proxy": "./src/proxy.mjs",
-    "./ca": "./src/ca.mjs",
-    "./rules": "./src/rules.mjs"
-  },
-  "name": "legy-mock-proxy",
-  "private": true,
-  "scripts": {
-    "start": "node ./bin/legy-mock-proxy.mjs",
-    "test": "node --test --test-concurrency=1 test/*.test.mjs",
-    "start:proxy": "node ./bin/legy-mock-proxy.mjs start",
-    "typecheck": "tsc --noEmit"
-  },
-  "type": "module",
-  "version": "0.5.15",
-  "devDependencies": {
-    "@evex-dev/linejs-types": "^3.6.14",
-    "@types/node": "^24.19.5",
-    "typescript": "^5.9.3"
-  }
+	"bin": {
+		"legy-mock-proxy": "./bin/legy-mock-proxy.mjs"
+	},
+	"description": "MITM proxy + mock LINE legy server: per-flow passthrough / rewrite / mock for rooted Android and linejs / linejs-app tests",
+	"engines": {
+		"node": ">=22.18.0"
+	},
+	"exports": {
+		".": "./src/server.mjs",
+		"./client-fetch": "./src/client-fetch.mjs",
+		"./thrift": "./src/thrift.mjs",
+		"./proxy": "./src/proxy.mjs",
+		"./ca": "./src/ca.mjs",
+		"./rules": "./src/rules.mjs"
+	},
+	"name": "legy-mock-proxy",
+	"private": true,
+	"scripts": {
+		"start": "node ./bin/legy-mock-proxy.mjs",
+		"test": "node --test --test-concurrency=1 test/*.test.mjs",
+		"start:proxy": "node ./bin/legy-mock-proxy.mjs start",
+		"typecheck": "tsc --noEmit"
+	},
+	"type": "module",
+	"version": "0.5.16",
+	"devDependencies": {
+		"@evex-dev/linejs-types": "^3.6.14",
+		"@types/node": "^24.19.5",
+		"typescript": "^5.9.3"
+	}
 }

@@ -59,10 +59,23 @@ export const SQUARE2_MID = mid("s", 201);
 // ticket (findSquareByInvitationTicketV2 -> joinSquare).
 export const JOINABLE_SQUARE_MID = mid("s", 202);
 export const JOINABLE_SQUARE_NAME = "モック参加可能スクエア";
+// Joinable Squares for the other two joinMethods (no self member
+// until joinSquare): APPROVAL (1, admin question shown to the
+// applicant; the answer lands in SquareMember.joinMessage) and
+// CODE (2, checkJoinCode with CODE_SQUARE_JOIN_CODE issues a
+// joinToken for joinSquare's codeValue.code).
+export const APPROVAL_SQUARE_MID = mid("s", 203);
+export const APPROVAL_SQUARE_NAME = "モック承認制スクエア";
+export const APPROVAL_JOIN_QUESTION = "参加理由を教えてください（モック）";
+export const CODE_SQUARE_MID = mid("s", 204);
+export const CODE_SQUARE_NAME = "モックコード制スクエア";
+export const CODE_SQUARE_JOIN_CODE = "mock-join-code";
 export const SQUARE_CHAT_MID = mid("m", 400);
 export const SQUARE_CHAT2_MID = mid("m", 401);
 export const SQUARE_CHAT3_MID = mid("m", 402);
 export const JOINABLE_SQUARE_CHAT_MID = mid("m", 403);
+export const APPROVAL_SQUARE_CHAT_MID = mid("m", 404);
+export const CODE_SQUARE_CHAT_MID = mid("m", 405);
 export const SELF_SQUARE_MEMBER_MID = mid("p", 300);
 export const SELF_SQUARE2_MEMBER_MID = mid("p", 310);
 // Main-Square admin seeds (not in any SquareChat memberMids, so
@@ -75,6 +88,8 @@ export const SQUARE_BANNED_MEMBER_MID = mid("p", 322);
 // Square invitation tickets: link form https://line.me/ti/g2/<ticket>.
 export const SQUARE_INVITATION_TICKET = "mock-square-ticket-main";
 export const JOINABLE_SQUARE_TICKET = "mock-square-ticket-joinable";
+export const APPROVAL_SQUARE_TICKET = "mock-square-ticket-approval";
+export const CODE_SQUARE_TICKET = "mock-square-ticket-code";
 // Square bot mid ("v" + 32 hex). Bots are not SquareMembers; the
 // seed bot speaks in メイン雑談 and its name/icon resolve only via
 // getSquareBot (/BP1).
@@ -291,6 +306,11 @@ function seedSquares() {
 		// Joinable Square members (no self member until joinSquare).
 		member(330, JOINABLE_SQUARE_MID, sho.displayName, 1, sho.mid),
 		member(331, JOINABLE_SQUARE_MID, hana.displayName, 10, hana.mid),
+		// APPROVAL / CODE joinable Squares (same: no self member).
+		member(332, APPROVAL_SQUARE_MID, ken.displayName, 1, ken.mid),
+		member(333, APPROVAL_SQUARE_MID, aoi.displayName, 10, aoi.mid),
+		member(334, CODE_SQUARE_MID, aoi.displayName, 1, aoi.mid),
+		member(335, CODE_SQUARE_MID, ken.displayName, 10, ken.mid),
 	];
 	// One bot in メイン雑談. profileImageObsHash is a dummy hash like
 	// the square/member icons: clients map it to
@@ -358,6 +378,43 @@ function seedSquares() {
 			revision: 1,
 			state: 0,
 			createdAt: T0,
+			joinMethodType: 0, // NONE
+		},
+		{
+			mid: APPROVAL_SQUARE_MID,
+			name: APPROVAL_SQUARE_NAME,
+			profileImageObsHash: "mock-square-icon-4",
+			welcomeMessage: "承認制スクエアへようこそ",
+			desc: "参加申請に管理者の承認が要るモックスクエア",
+			searchable: true,
+			type: 1,
+			categoryId: 1,
+			invitationTicket: APPROVAL_SQUARE_TICKET,
+			invitationURL: `https://line.me/ti/g2/${APPROVAL_SQUARE_TICKET}`,
+			ableToUseInvitationTicket: true,
+			revision: 1,
+			state: 0,
+			createdAt: T0,
+			joinMethodType: 1, // APPROVAL
+			joinApprovalMessage: APPROVAL_JOIN_QUESTION,
+		},
+		{
+			mid: CODE_SQUARE_MID,
+			name: CODE_SQUARE_NAME,
+			profileImageObsHash: "mock-square-icon-5",
+			welcomeMessage: "コード制スクエアへようこそ",
+			desc: "参加コードが要るモックスクエア",
+			searchable: true,
+			type: 1,
+			categoryId: 1,
+			invitationTicket: CODE_SQUARE_TICKET,
+			invitationURL: `https://line.me/ti/g2/${CODE_SQUARE_TICKET}`,
+			ableToUseInvitationTicket: true,
+			revision: 1,
+			state: 0,
+			createdAt: T0,
+			joinMethodType: 2, // CODE
+			joinCode: CODE_SQUARE_JOIN_CODE,
 		},
 	];
 	const squareChats = [
@@ -409,6 +466,32 @@ function seedSquares() {
 			state: 0,
 			memberMids: [mid("p", 330), mid("p", 331)],
 			invitationUrl: `https://line.me/ti/g2/${JOINABLE_SQUARE_TICKET}`,
+			createdTime: T0,
+		},
+		{
+			squareChatMid: APPROVAL_SQUARE_CHAT_MID,
+			squareMid: APPROVAL_SQUARE_MID,
+			type: 4, // SQUARE_DEFAULT
+			name: "承認制雑談",
+			chatImageObsHash: "mock-square-chat-icon-4",
+			squareChatRevision: 1,
+			maxMemberCount: 5000,
+			state: 0,
+			memberMids: [mid("p", 332), mid("p", 333)],
+			invitationUrl: `https://line.me/ti/g2/${APPROVAL_SQUARE_TICKET}`,
+			createdTime: T0,
+		},
+		{
+			squareChatMid: CODE_SQUARE_CHAT_MID,
+			squareMid: CODE_SQUARE_MID,
+			type: 4, // SQUARE_DEFAULT
+			name: "コード制雑談",
+			chatImageObsHash: "mock-square-chat-icon-5",
+			squareChatRevision: 1,
+			maxMemberCount: 5000,
+			state: 0,
+			memberMids: [mid("p", 334), mid("p", 335)],
+			invitationUrl: `https://line.me/ti/g2/${CODE_SQUARE_TICKET}`,
 			createdTime: T0,
 		},
 	];
