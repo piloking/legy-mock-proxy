@@ -17,6 +17,6 @@
 		"types": ["node"],
 		"forceConsistentCasingInFileNames": true
 	},
-	"include": ["src/**/*.mjs", "bin/**/*.mjs"],
+	"include": ["src/**/*.mjs", "bin/**/*.mjs", "types/**/*.d.ts"],
 	"exclude": ["node_modules", "test"]
 }
