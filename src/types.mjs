@@ -399,4 +399,86 @@
  * @property {MockAlbum[]} albums
  */
 
+/**
+ * Where ctx.legy() / default "legy" forwards: the real legy (or, in
+ * tests, another mock instance). Missing fields fall back to
+ * https://legy-jp.line-apps.com:443; without an explicit upstream at
+ * all, the proxy's original Host header wins over that default.
+ * @typedef {object} UpstreamOptions
+ * @property {"http" | "https"} [protocol]
+ * @property {string} [host]
+ * @property {number} [port]
+ * @property {boolean} [insecure] skip TLS verification (https only)
+ * @property {number} [timeoutMs] forward timeout (default 120000)
+ */
+
+/**
+ * Options for ctx.mock({ args }) / ctx.legy({ args }): replacement
+ * arguments as a field-id-keyed struct (same shape as ctx.args).
+ * Without it, the original request arguments/body are used as-is;
+ * mutating ctx.args in place does not change what mock/legy/next
+ * receive, pass { args: ctx.args } after mutating.
+ * @typedef {object} RpcDelegateOptions
+ * @property {ThriftStruct} [args]
+ */
+
+/**
+ * Context handed to an RPC handler registered with mock.on(...).
+ * @typedef {object} RpcContext
+ * @property {string} service service name from the path ("talk",
+ *   "square", "sync", "poll", "channel", "shop", "bot", "liff",
+ *   "auth", "compact", or a mechanical first-segment name)
+ * @property {string} method thrift method name ("getProfile")
+ * @property {string} path RPC path ("/S4"; the inner path for /enc)
+ * @property {boolean} enc arrived via the /enc encrypted transport
+ *   (mock-key decrypted; ctx.legy() then throws, it cannot
+ *   re-encrypt for the real legy)
+ * @property {ThriftStruct} args decoded arguments, field-id keyed
+ * @property {any} arg1 args[1] ?? {} (most RPCs' request struct)
+ * @property {string | undefined} authToken x-line-access (handler
+ *   use only; never logged)
+ * @property {Record<string, any>} state mock internal state (seed,
+ *   messages, requestLog, ...); directly mutable
+ * @property {any} instance the LegyMock itself (inject/admin
+ *   methods, on/off, reset, ...)
+ * @property {AbortSignal} [signal] aborts on client disconnect
+ * @property {Record<string, string | string[] | undefined>} headers
+ *   original request headers (outer headers for /enc)
+ * @property {() => Promise<RpcResult>} next next handler in the
+ *   chain, or the standard processing (default/defaults routing) at
+ *   the end; runs at most once, repeat calls return the same promise
+ * @property {(options?: RpcDelegateOptions) => Promise<RpcResult>} mock
+ *   builtin mock implementation; callable any number of times
+ * @property {(options?: RpcDelegateOptions) => Promise<RpcResult>} legy
+ *   forward to the upstream legy and decode its response; callable
+ *   any number of times (each call is a real request), throws on
+ *   connection failure / timeout / non-thrift response
+ * @property {(fields: NestedArray) => RpcResult} result success result
+ * @property {(code: number, reason: string) => RpcResult} exception
+ *   service exception result (wire shape follows the service)
+ */
+
+/**
+ * RPC handler: return an RpcResult to answer, undefined to pass to
+ * ctx.next(), or throw to answer HTTP 500.
+ * @typedef {(ctx: RpcContext) => Promise<RpcResult | undefined> | RpcResult | undefined} RpcHandler
+ */
+
+/**
+ * config.js shape for defineConfig (runtime identity; this type is
+ * for editor completion / checking). The mock/proxy sections are
+ * consumed by the CLI, setup(mock) registers handlers before listen.
+ * @typedef {object} MockConfig
+ * @property {"mock" | "legy"} [default] standard processing for RPCs
+ *   with no handler and for the end of a handler chain
+ * @property {Record<string, "mock" | "legy">} [defaults] per-service
+ *   ("square") or per-method ("talk.sendMessage") override of default
+ * @property {UpstreamOptions} [upstream]
+ * @property {Record<string, any>} [mock] mock options (port, host,
+ *   qrPinCode, email, password, log, ...)
+ * @property {Record<string, any>} [proxy] proxy options (preset,
+ *   host, connectPort, tlsPort, rules, defaultAction, hook, ...)
+ * @property {(mock: any) => void | Promise<void>} [setup]
+ */
+
 export {};

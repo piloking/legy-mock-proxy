@@ -46,6 +46,11 @@
 //   event-driven name/pin/mute/memberCount updates. The request log
 //   records getChats/getContacts/getNotificationSettings batch sizes
 //   for TTL-burst assertions.
+// - Library use: mock.on("service.method" | "service.*" | "*",
+//   handler) intercepts thrift RPCs (override / wrap via ctx.next(),
+//   ctx.mock(), ctx.legy() upstream forwarding); createLegyMock
+//   default/defaults pick the standard processing per RPC. See
+//   src/handlers.mjs and CONFIG-DESIGN.md.
 // - QR login approval is controllable via /__mock__/qr-login
 //   (immediate default / manual hold + approve / expired Timeout,
 //   polling budget); held checks abort cleanly on client disconnect
@@ -53,8 +58,10 @@
 // - No CORS headers anywhere: same-origin access is the point. Admin APIs
 //   under /__mock__/ are the only JSON endpoints.
 //
-// Real accounts and real LINE servers are never contacted. Mock tokens are
-// clearly marked (legacy: "mock-legacy-token-...", V3: JWT with mock claims).
+// By default no real LINE server is contacted; only an explicit
+// ctx.legy() handler call or default/defaults "legy" routing forwards
+// to the upstream. Mock tokens are clearly marked (legacy:
+// "mock-legacy-token-...", V3: JWT with mock claims).
 
 import { createServer } from "node:http";
 import {
@@ -78,6 +85,18 @@ import {
 	encryptLegyResponse,
 	generateLegyKeyPair,
 } from "./legy.mjs";
+import {
+	assertHandlerKey,
+	decodeRpcResultBody,
+	encodeArgsBody,
+	forwardToUpstream,
+	handlerKeyMatches,
+	isLoopbackHost,
+	resolveUpstreamTarget,
+	serviceForPath,
+} from "./handlers.mjs";
+
+export { SERVICE_FOR_PATH, SERVICE_PATHS, serviceForPath } from "./handlers.mjs";
 
 /** @typedef {import("./types.mjs").NestedArray} NestedArray */
 /** @typedef {import("./types.mjs").ThriftStruct} ThriftStruct */
@@ -102,6 +121,10 @@ import {
 /** @typedef {import("./types.mjs").MockNoteMedia} MockNoteMedia */
 /** @typedef {import("./types.mjs").MockAlbum} MockAlbum */
 /** @typedef {import("./types.mjs").MockAlbumPhoto} MockAlbumPhoto */
+/** @typedef {import("./types.mjs").RpcContext} RpcContext */
+/** @typedef {import("./types.mjs").RpcHandler} RpcHandler */
+/** @typedef {import("./types.mjs").RpcDelegateOptions} RpcDelegateOptions */
+/** @typedef {import("./types.mjs").UpstreamOptions} UpstreamOptions */
 
 /**
  * @typedef {object} MockOptions
@@ -112,6 +135,16 @@ import {
  * @property {boolean} [acceptQrCertificate]
  * @property {boolean} [forceRefreshOnce]
  * @property {boolean} [log]
+ * @property {"mock" | "legy"} [default] standard processing for RPCs
+ *   with no matching handler and for the end of a handler chain
+ *   (ctx.next()): the builtin mock, or forwarding to the upstream
+ *   legy. Default "mock".
+ * @property {Record<string, "mock" | "legy">} [defaults] per-service
+ *   ("square") or per-method ("talk.sendMessage") override of
+ *   `default`; method wins over service wins over `default`.
+ * @property {UpstreamOptions} [upstream] ctx.legy() / default "legy"
+ *   destination. Default: the proxy's original Host header when the
+ *   flow came through the proxy, else https://legy-jp.line-apps.com.
  */
 
 /**
@@ -416,9 +449,46 @@ export class LegyMock {
 	host;
 	/** @type {string} */
 	baseUrl;
+	// RPC handlers registered with on(), in registration order. Kept
+	// on the instance, not in state: reset() reseeds state and must
+	// not drop handler registrations.
+	/** @type {{ key: string, handler: RpcHandler }[]} */
+	#rpcHandlers = [];
 
 	/** @param {MockOptions} [options] */
 	constructor(options = {}) {
+		if (options.default !== undefined
+			&& options.default !== "mock" && options.default !== "legy") {
+			throw new TypeError(
+				`createLegyMock: default must be "mock" or "legy", got ${JSON.stringify(options.default)}`,
+			);
+		}
+		for (const [key, value] of Object.entries(options.defaults ?? {})) {
+			if (value !== "mock" && value !== "legy") {
+				throw new TypeError(
+					`createLegyMock: defaults[${JSON.stringify(key)}] must be "mock" or "legy", got ${JSON.stringify(value)}`,
+				);
+			}
+		}
+		if (options.upstream !== undefined) {
+			const { protocol, host, port, timeoutMs } = options.upstream;
+			if (protocol !== undefined && protocol !== "http" && protocol !== "https") {
+				throw new TypeError(
+					`createLegyMock: upstream.protocol must be "http" or "https", got ${JSON.stringify(protocol)}`,
+				);
+			}
+			if (host !== undefined && (typeof host !== "string" || !host)) {
+				throw new TypeError("createLegyMock: upstream.host must be a non-empty string");
+			}
+			if (port !== undefined
+				&& (!Number.isInteger(port) || port < 1 || port > 65535)) {
+				throw new TypeError("createLegyMock: upstream.port must be an integer 1..65535");
+			}
+			if (timeoutMs !== undefined
+				&& (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+				throw new TypeError("createLegyMock: upstream.timeoutMs must be a positive number");
+			}
+		}
 		this.options = {
 			qrPinCode: options.qrPinCode ?? "123456",
 			email: options.email ?? "mock@example.invalid",
@@ -432,6 +502,9 @@ export class LegyMock {
 			// MUST_REFRESH_V3_TOKEN once, to exercise token refresh.
 			forceRefreshOnce: options.forceRefreshOnce ?? false,
 			log: options.log ?? false,
+			default: options.default ?? "mock",
+			defaults: { ...(options.defaults ?? {}) },
+			upstream: options.upstream ? { ...options.upstream } : undefined,
 		};
 		this.legyKeys = generateLegyKeyPair();
 		// RSA keypair for email-login credentials (getRSAKeyInfo).
@@ -445,8 +518,10 @@ export class LegyMock {
 		this.http = createServer((req, res) => {
 			this.#handle(req, res).catch((err) => {
 				if (this.options.log) console.error("[legy-mock-proxy]", err);
-				if (!res.headersSent) res.writeHead(500, { "content-type": "text/plain" });
-				res.end("mock internal error\n");
+				if (!res.headersSent && !res.destroyed) {
+					res.writeHead(500, { "content-type": "text/plain" });
+				}
+				if (!res.destroyed && !res.writableEnded) res.end("mock internal error\n");
 			});
 		});
 	}
@@ -637,6 +712,45 @@ export class LegyMock {
 			this.http.closeAllConnections?.();
 			this.http.close(() => resolve());
 		});
+	}
+
+	/**
+	 * Register an RPC handler. Key is "service.method" (exact),
+	 * "service.*" (whole service), or "*" (every RPC); the service
+	 * comes from the request path (see SERVICE_PATHS/serviceForPath).
+	 * Multiple handlers may match one RPC: they chain in registration
+	 * order, each advancing with ctx.next() (returning undefined also
+	 * advances). Handlers survive reset(). Returns an unsubscribe
+	 * function for this registration.
+	 * @param {string} key @param {RpcHandler} handler
+	 * @returns {() => void}
+	 */
+	on(key, handler) {
+		assertHandlerKey(key);
+		if (typeof handler !== "function") {
+			throw new TypeError("mock.on: handler must be a function");
+		}
+		const entry = { key, handler };
+		this.#rpcHandlers.push(entry);
+		return () => {
+			const index = this.#rpcHandlers.indexOf(entry);
+			if (index !== -1) this.#rpcHandlers.splice(index, 1);
+		};
+	}
+
+	/**
+	 * Remove one registration of `handler` under `key` (the earliest
+	 * when the same pair was registered more than once). Returns
+	 * whether anything was removed.
+	 * @param {string} key @param {RpcHandler} handler @returns {boolean}
+	 */
+	off(key, handler) {
+		const index = this.#rpcHandlers.findIndex(
+			(entry) => entry.key === key && entry.handler === handler,
+		);
+		if (index === -1) return false;
+		this.#rpcHandlers.splice(index, 1);
+		return true;
 	}
 
 	// ---------- helpers ----------
@@ -4779,7 +4893,9 @@ export class LegyMock {
 		// response; aborting then is harmless (waiter already gone).
 		const abort = new AbortController();
 		res.on("close", () => abort.abort());
-		const ctx = { signal: abort.signal };
+		// requestPath keeps the query string for ctx.legy() forwarding
+		// (path alone is the routing/service key).
+		const ctx = { signal: abort.signal, requestPath: path + url.search };
 		const send = (status, data, headers = {}) => {
 			if (res.destroyed || res.writableEnded) return;
 			res.writeHead(status, { server: "legy", ...headers });
@@ -4900,37 +5016,287 @@ export class LegyMock {
 		return sendJson(404, { message: "mock: unknown LIFF api" });
 	}
 
-	/** RPC dispatch + request log. Held QR/PIN checks log at start
-	 * (so /__mock__/requests shows the poll and its pending state
-	 * while waiting) and record outcome/aborted in the same entry;
-	 * other RPCs log on completion as before.
-	 * @param {string} path @param {string} name @param {ThriftStruct} data
-	 * @param {string} [authToken]
-	 * @param {{ signal?: AbortSignal }} [ctx] @param {string} [encPath]
-	 * @returns {Promise<RpcResult & { aborted?: boolean }>} */
-	async #dispatchRpc(path, name, data, authToken, ctx, encPath) {
-		if (name === "checkQrCodeVerified" || name === "checkPinCodeVerified") {
-			const logEntry = this.#logEntry({
-				...(encPath ? { enc: encPath } : {}),
-				rpc: name,
-				path,
-				pending: true,
-			});
-			return this.#rpc(path, name, data, authToken, { signal: ctx?.signal, logEntry });
+	/** Standard processing for an RPC: defaults["service.method"] >
+	 * defaults["service"] > default > "mock".
+	 * @param {string} service @param {string} method
+	 * @returns {"mock" | "legy"} */
+	#defaultTarget(service, method) {
+		return this.options.defaults[`${service}.${method}`]
+			?? this.options.defaults[service]
+			?? this.options.default;
+	}
+
+	/** Service-shaped exception result for ctx.exception(): Square,
+	 * Channel and Bot exceptions have their own wire structs, so the
+	 * exceptionFields follow the service instead of always using the
+	 * Talk shape.
+	 * @param {string} service @param {number} code @param {string} reason
+	 * @returns {RpcResult} */
+	#serviceException(service, code, reason) {
+		if (service === "square") return this.#squareException(code, reason);
+		if (service === "channel") return this.#channelException(code, reason);
+		if (service === "bot") return this.#botException(code, reason);
+		return { exception: [code, reason] };
+	}
+
+	/** Forward one RPC to the upstream legy and decode its response
+	 * into an RpcResult. Without replacement args the original thrift
+	 * body is forwarded byte-for-byte; with them the body is
+	 * re-encoded (wire types recovered from the original body).
+	 * Failure (connect/timeout/non-200/non-thrift) throws; no
+	 * automatic fallback to the builtin mock.
+	 * @param {{ path: string, name: string, protocol: number,
+	 *   headers: Record<string, string | string[] | undefined>,
+	 *   body: Buffer, requestPath: string, enc: boolean,
+	 *   signal?: AbortSignal }} info
+	 * @param {RpcDelegateOptions} [options]
+	 * @returns {Promise<RpcResult>} */
+	async #forwardLegy(info, options) {
+		if (info.enc) {
+			// /enc decrypted with the mock key cannot be re-encrypted
+			// for the real legy (its key is LINE's, and the inner
+			// request was addressed to the mock), so legy delegation
+			// is impossible here; ctx.mock() still works. This also
+			// covers default "legy" reaching an /enc RPC: it throws
+			// and the client gets HTTP 500 instead of a silent mock
+			// answer the configuration did not ask for.
+			throw new Error(
+				"ctx.legy(): not available for /enc requests "
+				+ "(mock-key decrypted traffic cannot be re-encrypted for the real legy)",
+			);
 		}
-		const result = await this.#rpc(path, name, data, authToken, ctx);
-		this.#log({
-			...(encPath ? { enc: encPath } : {}),
-			rpc: name,
-			path,
-			exception: result.exception?.[1],
-			...this.#rpcLogSummary(name, data),
+		const target = resolveUpstreamTarget(
+			this.options.upstream,
+			info.headers?.host,
+		);
+		// Forwarding to this very instance would re-dispatch the same
+		// RPC into the same handlers forever.
+		if (this.port && target.port === this.port && isLoopbackHost(target.host)) {
+			throw new Error(
+				"ctx.legy(): upstream resolves to this mock instance itself "
+				+ `(${target.protocol}://${target.host}:${target.port}); refusing to forward in a loop`,
+			);
+		}
+		const body = options?.args !== undefined
+			? encodeArgsBody({
+				name: info.name,
+				protocol: info.protocol,
+				args: options.args,
+				originalBody: info.body,
+			})
+			: info.body;
+		const { status, body: responseBody } = await forwardToUpstream({
+			target,
+			path: info.requestPath,
+			headers: info.headers ?? {},
+			body,
+			signal: info.signal,
 		});
+		if (status !== 200) {
+			throw new Error(
+				`ctx.legy(): upstream answered HTTP ${status} `
+				+ `(${target.protocol}://${target.host}:${target.port}${info.requestPath})`,
+			);
+		}
+		return decodeRpcResultBody(responseBody);
+	}
+
+	/** Validate a handler/terminal result shape. Returning anything
+	 * else (null, a bare fields array, {}) is a handler bug and
+	 * answers 500 rather than a silently empty success.
+	 * @param {any} result @param {string} service @param {string} method
+	 * @returns {RpcResult & { aborted?: boolean }} */
+	#assertRpcResult(result, service, method) {
+		const ok = result && typeof result === "object" && (
+			Array.isArray(result.fields)
+			|| (Array.isArray(result.exception)
+				&& typeof result.exception[0] === "number"
+				&& typeof result.exception[1] === "string")
+			|| Array.isArray(result.exceptionFields)
+			|| (Array.isArray(result.appException)
+				&& typeof result.appException[0] === "string")
+			|| result.aborted === true
+		);
+		if (!ok) {
+			throw new TypeError(
+				`handler for ${service}.${method} returned an invalid RpcResult; `
+				+ "return ctx.result(fields), ctx.exception(code, reason), "
+				+ "a ctx.mock()/ctx.legy()/ctx.next() result, or undefined",
+			);
+		}
 		return result;
 	}
 
+	/** RPC dispatch: handler chain (mock.on) in front of the standard
+	 * processing, plus the request log. Held QR/PIN checks log at
+	 * start (so /__mock__/requests shows the poll and its pending
+	 * state while waiting) and record outcome/aborted in the same
+	 * entry; a handler answering the check itself clears pending
+	 * with outcome "handler". Other RPCs log on completion as
+	 * before. A handler throw (or a failed legy forward at the
+	 * chain end) logs and rethrows, which #handle turns into HTTP
+	 * 500; if the client already disconnected it becomes the usual
+	 * aborted result instead.
+	 * @param {string} path @param {string} name @param {ThriftStruct} data
+	 * @param {string} [authToken]
+	 * @param {{ signal?: AbortSignal, headers?: Record<string, any>,
+	 *   body?: Buffer, protocol?: number, requestPath?: string,
+	 *   enc?: boolean }} [info]
+	 * @returns {Promise<RpcResult & { aborted?: boolean }>} */
+	async #dispatchRpc(path, name, data, authToken, info = {}) {
+		const service = serviceForPath(path);
+		const isQrCheck = name === "checkQrCodeVerified" || name === "checkPinCodeVerified";
+		const logEntry = isQrCheck
+			? this.#logEntry({
+				...(info.enc ? { enc: path } : {}),
+				rpc: name,
+				path,
+				pending: true,
+			})
+			: undefined;
+		const forwardInfo = {
+			path,
+			name,
+			protocol: info.protocol ?? 4,
+			headers: info.headers ?? {},
+			body: info.body ?? Buffer.alloc(0),
+			requestPath: info.requestPath ?? path,
+			enc: info.enc ?? false,
+			signal: info.signal,
+		};
+		// Builtin mock with the original args (or the handler's
+		// replacement). logEntry rides along so a held QR/PIN check
+		// records its outcome exactly as without handlers.
+		const runMock = (options) => this.#rpc(
+			path,
+			name,
+			options?.args !== undefined ? options.args : data,
+			authToken,
+			{ signal: info.signal, logEntry },
+		);
+		const runStandard = () => this.#defaultTarget(service, name) === "legy"
+			? this.#forwardLegy(forwardInfo)
+			: runMock();
+		const matched = this.#rpcHandlers.filter(
+			(entry) => handlerKeyMatches(entry.key, service, name),
+		);
+		const runChain = async (index) => {
+			if (index >= matched.length) return runStandard();
+			let nextPromise;
+			const ctx = {
+				service,
+				method: name,
+				path,
+				enc: forwardInfo.enc,
+				args: data,
+				arg1: data?.[1] ?? {},
+				authToken,
+				state: this.state,
+				// The design draft used ctx.mock for both the instance
+				// and the builtin-mock delegate; the delegate keeps
+				// ctx.mock (a function) and the instance is ctx.instance.
+				instance: this,
+				signal: info.signal,
+				headers: forwardInfo.headers,
+				next: () => {
+					// One execution, shared promise: calling next()
+					// twice (or returning undefined after calling it)
+					// must not run the rest of the chain twice. The
+					// catch branch keeps a fire-and-forget next()
+					// from becoming an unhandled rejection; awaiters
+					// still see the rejection on the shared promise.
+					if (!nextPromise) {
+						nextPromise = runChain(index + 1);
+						nextPromise.catch(() => {});
+					}
+					return nextPromise;
+				},
+				mock: (options) => runMock(options),
+				legy: (options) => this.#forwardLegy(forwardInfo, options),
+				result: (fields) => ({ fields }),
+				exception: (code, reason) => this.#serviceException(service, code, reason),
+			};
+			const result = await matched[index].handler(ctx);
+			if (result === undefined) return ctx.next();
+			return result;
+		};
+		try {
+			const result = this.#assertRpcResult(await runChain(0), service, name);
+			if (logEntry?.pending) {
+				// Answered without the builtin QR check running
+				// (handler result or legy forward): close the entry
+				// it opened at dispatch start.
+				logEntry.pending = false;
+				logEntry.outcome = matched.length ? "handler" : "legy";
+				if (result.exception) logEntry.exception = result.exception[1];
+			}
+			if (!isQrCheck) {
+				this.#log({
+					...(info.enc ? { enc: path } : {}),
+					rpc: name,
+					path,
+					exception: result.exception?.[1],
+					...this.#rpcLogSummary(name, data),
+				});
+			}
+			return result;
+		} catch (err) {
+			if (info.signal?.aborted) {
+				// Client already gone (disconnect during a held
+				// check / forward / handler): no response to send,
+				// same aborted shape as the builtin QR check.
+				if (logEntry) {
+					logEntry.pending = false;
+					logEntry.aborted = true;
+					logEntry.outcome = "aborted";
+				}
+				return { aborted: true };
+			}
+			console.error(
+				`[legy-mock-proxy] RPC handler error ${service}.${name} (${path}):`,
+				err,
+			);
+			if (logEntry) {
+				logEntry.pending = false;
+				logEntry.outcome = "error";
+				logEntry.error = String(err?.message ?? err);
+			} else {
+				this.#log({
+					...(info.enc ? { enc: path } : {}),
+					rpc: name,
+					path,
+					error: String(err?.message ?? err),
+					...this.#rpcLogSummary(name, data),
+				});
+			}
+			throw err;
+		}
+	}
+
+	/** RpcResult -> result-struct NestedArray + thrift message type,
+	 * the assembly #thriftRpc/#enc share. exceptionFields alone (no
+	 * exception tuple) still encodes as the service exception.
+	 * @param {RpcResult} result
+	 * @returns {{ fields: NestedArray, messageType: number }} */
+	#resultFields(result) {
+		if (result.appException) {
+			return {
+				fields: [[11, 1, result.appException[0]], [8, 2, result.appException[1] ?? 0]],
+				messageType: 3,
+			};
+		}
+		if (result.exception || result.exceptionFields) {
+			return {
+				fields: [[12, 1, result.exceptionFields
+					?? this.#exceptionFields(result.exception[0], result.exception[1])]],
+				messageType: 1,
+			};
+		}
+		return { fields: result.fields ?? [], messageType: 1 };
+	}
+
 	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send @param {string} [authTokenOverride]
-	 * @param {{ signal?: AbortSignal }} [ctx] */
+	 * @param {{ signal?: AbortSignal, requestPath?: string }} [ctx] */
 	async #thriftRpc(req, path, body, send, authTokenOverride, ctx) {
 		let parsed;
 		try {
@@ -4939,15 +5305,17 @@ export class LegyMock {
 			return send(400, "");
 		}
 		const authToken = authTokenOverride ?? headerValue(req.headers["x-line-access"]);
-		const result = await this.#dispatchRpc(path, parsed.name, parsed.data, authToken, ctx);
+		const result = await this.#dispatchRpc(path, parsed.name, parsed.data, authToken, {
+			signal: ctx?.signal,
+			headers: req.headers,
+			body,
+			protocol: parsed.protocol,
+			requestPath: ctx?.requestPath ?? path,
+			enc: false,
+		});
 		if (result.aborted) return; // client disconnected while held
-		/** @type {NestedArray} */
-		const fields = result.appException
-			? [[11, 1, result.appException[0]], [8, 2, result.appException[1]]]
-			: result.exception
-				? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
-				: result.fields;
-		return send(200, writeMessage(fields, parsed.name, parsed.protocol, result.appException ? 3 : 1), {
+		const { fields, messageType } = this.#resultFields(result);
+		return send(200, writeMessage(fields, parsed.name, parsed.protocol, messageType), {
 			"content-type": "application/x-thrift",
 		});
 	}
@@ -4962,7 +5330,8 @@ export class LegyMock {
 		});
 		if (!decrypted) {
 			// Same shape as the real gf/legy-jp /enc for probes and for
-			// clients encrypting to LINE's key: empty 404.
+			// clients encrypting to LINE's key: empty 404. Handlers do
+			// not run: the inner RPC is unknowable without the key.
 			this.#log({ enc: "undecryptable" });
 			return send(404, "", { "x-lcr": "386", "x-line-http": "P,LP,HC" });
 		}
@@ -4973,17 +5342,21 @@ export class LegyMock {
 		} catch {
 			return send(400, "");
 		}
+		// Mock-key traffic joins the same dispatch (handlers apply,
+		// ctx.enc is true); ctx.legy() throws there, see #forwardLegy.
 		const result = await this.#dispatchRpc(
-			innerPath, parsed.name, parsed.data, decrypted.accessToken, ctx, innerPath,
+			innerPath, parsed.name, parsed.data, decrypted.accessToken, {
+				signal: ctx?.signal,
+				headers: req.headers,
+				body: decrypted.body,
+				protocol: parsed.protocol,
+				requestPath: decrypted.path,
+				enc: true,
+			},
 		);
 		if (result.aborted) return; // client disconnected while held
-		/** @type {NestedArray} */
-		const fields = result.appException
-			? [[11, 1, result.appException[0]], [8, 2, result.appException[1]]]
-			: result.exception
-				? [[12, 1, result.exceptionFields ?? this.#exceptionFields(result.exception[0], result.exception[1])]]
-				: result.fields;
-		const responseBody = writeMessage(fields, parsed.name, parsed.protocol, result.appException ? 3 : 1);
+		const { fields, messageType } = this.#resultFields(result);
+		const responseBody = writeMessage(fields, parsed.name, parsed.protocol, messageType);
 		return send(
 			200,
 			encryptLegyResponse({ aesKey: decrypted.aesKey, status: 200, body: responseBody }),
@@ -4991,6 +5364,12 @@ export class LegyMock {
 		);
 	}
 
+	// Compact message send (/CA5 plain, /ECA5 E2EE) is a non-thrift
+	// binary format (no method name, no RpcResult-shaped response,
+	// no exception encoding), so it does not join the handler
+	// dispatch: mock.on("compact.*") never fires and default "legy"
+	// does not forward it. serviceForPath still maps both paths to
+	// "compact" so the table stays complete for a future design.
 	/** @param {import("node:http").IncomingMessage} req @param {string} path @param {Buffer} body @param {SendFn} send */
 	#compactMessage(req, path, body, send) {
 		const authToken = headerValue(req.headers["x-line-access"]);
@@ -6467,4 +6846,15 @@ function encryptKeychain(ephemeralPrivateKey, clientPublicKey, keychain) {
 /** @param {MockOptions} [options] @returns {LegyMock} */
 export function createLegyMock(options) {
 	return new LegyMock(options);
+}
+
+/**
+ * Identity helper for config.js: returns the config unchanged, the
+ * JSDoc type is what gives editors completion/checking on the
+ * default/defaults/upstream/mock/proxy/setup shape.
+ * @template {import("./types.mjs").MockConfig} T
+ * @param {T} config @returns {T}
+ */
+export function defineConfig(config) {
+	return config;
 }
