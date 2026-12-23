@@ -7,7 +7,10 @@
 		"node": ">=22.18.0"
 	},
 	"exports": {
-		".": "./src/server.mjs",
+		".": {
+			"types": "./types/index.d.ts",
+			"default": "./src/server.mjs"
+		},
 		"./client-fetch": "./src/client-fetch.mjs",
 		"./thrift": "./src/thrift.mjs",
 		"./proxy": "./src/proxy.mjs",
@@ -20,9 +23,11 @@
 		"start": "node ./bin/legy-mock-proxy.mjs",
 		"test": "node --test --test-concurrency=1 test/*.test.mjs",
 		"start:proxy": "node ./bin/legy-mock-proxy.mjs start",
-		"typecheck": "tsc --noEmit"
+		"gen:rpc-keys": "node scripts/gen-rpc-keys.mjs",
+		"typecheck": "tsc --noEmit && tsc --noEmit --skipLibCheck false --strict --target ES2022 --module ESNext --moduleResolution bundler --types node types/index.d.ts"
 	},
 	"type": "module",
+	"types": "./types/index.d.ts",
 	"version": "0.5.23",
 	"devDependencies": {
 		"@evex-dev/linejs-types": "^3.6.14",
