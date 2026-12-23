@@ -35,7 +35,8 @@ node bin/legy-mock-proxy.mjs start --preset observe --log
 | オプション | 意味 |
 | --- | --- |
 | `--preset all-mock\|observe\|hybrid` | プリセット（既定 observe） |
-| `--config rules.json` | ルール設定ファイル（下記） |
+| `--config config.js` | config.js（下記）。`.json` は従来のルール設定ファイル |
+| `--no-proxy` | proxyを起動しない（configにproxy節があっても抑止） |
 | `--hook hook.mjs` | JS hook（`onRequest(ctx)` / `onResponse(ctx)` を export） |
 | `--host 0.0.0.0` | bind先（既定 0.0.0.0。LAN公開になるので注意） |
 | `--port / --connect-port / --tls-port` | 8917 / 8918 / 8943 |
@@ -48,6 +49,67 @@ node bin/legy-mock-proxy.mjs start --preset observe --log
 | `--upstream-insecure` | 上流TLS証明書を検証しない（明示時のみ） |
 | `--upstream-map host=http://127.0.0.1:PORT,...` | 上流をローカルmock等へ差し替え（自己完結の通過/書き換え確認用。config JSONの `upstreamMap` でも可） |
 | `--log` | flowをstdoutへ |
+
+## config.js とライブラリAPI（mock.on）
+
+設計は [CONFIG-DESIGN.md](CONFIG-DESIGN.md)。`--config config.js`
+（`.js` / `.mjs`）でmock/proxy設定とRPCハンドラ登録をまとめて書ける。
+`.json` は従来どおりproxyルール専用。優先順位は CLIフラグ > config > 既定。
+configに `proxy` 節があればサブコマンド無しでもproxyが起動する
+（`--no-proxy` で抑止）。
+
+```js
+// config.js
+import { defineConfig } from "legy-mock-proxy";
+
+export default defineConfig({
+  default: "legy",                    // 標準処理: "mock" | "legy"（省略時 mock）
+  defaults: { "talk.sendMessage": "mock" },  // service/method単位の上書き
+  upstream: { host: "legy-jp.line-apps.com" },
+  mock: { port: 8917, log: true },
+  proxy: { preset: "all-mock" },      // 全部backendで受けてdefaultで振り分ける
+  setup(mock) {
+    mock.on("talk.getProfile", async (ctx) => {
+      const r = await ctx.legy();     // 実legyへ渡してresponseを受ける
+      return r;                       // r.fields を加工して返せる
+    });
+    mock.on("square.*", async (ctx) => ctx.mock());  // 組み込みmockへ
+  },
+});
+```
+
+Nodeライブラリとしても同じことができる:
+
+```js
+import { createLegyMock } from "legy-mock-proxy";
+
+const mock = createLegyMock({ default: "legy" });
+const off = mock.on("talk.getProfile", async (ctx) => {
+  const r = await ctx.next();         // 次ハンドラ→標準処理（1回だけ実行）
+  return r;
+});
+await mock.listen(8917, "127.0.0.1");
+```
+
+- キーは `service.method`（`/S4`→talk、`/SQ1`→square、`/SYNC4`→sync、
+  `/P4`→poll、`/CH4`→channel、`/TSHOP4`→shop、`/BP1`→bot、
+  `/LIFF1`→liff、ログイン系→auth）。`talk.*` / `*` ワイルドカード可、
+  複数登録は登録順チェーン。`on` は解除関数を返し、`mock.off(key, handler)`
+  もある。`reset()` でハンドラは消えない。
+- ctx: `service/method/path/enc/args/arg1/authToken/state/instance/signal/
+  headers` と `next/mock/legy/result/exception`。`ctx.mock({args})` /
+  `ctx.legy({args})` で引数差し替え可（legyは再encodeして転送）。
+  戻り値は `RpcResult`（`{fields}` / `{exception:[code,reason]}` 等、
+  fieldsはNestedArray）。`undefined` 返却は `next()` 素通し、throwは500。
+- `default: "legy"` では未登録RPCも実legyへ転送される。転送失敗はthrowで
+  伝わり、自動でmockへは落ちない。proxy側でpassthroughされたフローは
+  backendに来ないためハンドラも効かない（全部受けるならpreset `all-mock`）。
+- `/enc`: 実アプリ分は復号不可で素通し（ハンドラ不発火）。mock鍵で復号
+  できた分はハンドラ可だが `ctx.legy()` は再暗号化不可でエラー。
+  compact（`/CA5`・`/ECA5`）は非thrift形式のためハンドラ対象外。
+- 型定義同梱（`types/index.d.ts`）。`mock.on` のキーは既知111キーの
+  unionで補完が効く（未知キーも許容）。キー一覧は
+  `npm run gen:rpc-keys` で再生成。
 
 ## プリセットとルール
 
