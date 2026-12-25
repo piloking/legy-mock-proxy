@@ -32,6 +32,24 @@ FRIENDS.push({
 	userid: "mock_official",
 	official: true,
 });
+// Non-friend user: resolvable only through getContact /
+// getContacts / getContactsV2 / getContactsV3 (profile-popup QA for
+// an unrelated u... mid). Deliberately absent from FRIENDS, so it
+// stays out of getAllContactIds / getUserFriendIds, has no 1:1 chat
+// seed and no E2EE key seed. Contact.status is UNSPECIFIED (0),
+// not FRIEND (1) -- see #contactFields.
+export const NON_FRIEND_MID = mid("u", 7);
+export const NON_FRIEND_NAME = "非友達ユーザー（モック）";
+/** @type {MockFriend[]} */
+export const NON_FRIEND_CONTACTS = [
+	{
+		mid: NON_FRIEND_MID,
+		displayName: NON_FRIEND_NAME,
+		statusMessage: "友だち一覧にはいないモックユーザー",
+		userid: "mock_stranger",
+		nonFriend: true,
+	},
+];
 export const GROUP_MID = mid("c", 100);
 export const GROUP_NAME = "モック開発グループ";
 // Group invitation ticket (GroupExtra.invitationTicket, fid 3): the
@@ -771,6 +789,10 @@ export function seedState() {
 			phone: "+81-90-0000-0000",
 		},
 		friends: FRIENDS,
+		// Non-friend contacts (getContacts系でのみ引ける。友達一覧・
+		// チャットには出ない). Copies so per-instance mutation of a
+		// contact never leaks into the seed template.
+		contacts: NON_FRIEND_CONTACTS.map((c) => ({ ...c })),
 		chats,
 		messages,
 	};
