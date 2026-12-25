@@ -11,7 +11,9 @@ thrift method）で **通過 (passthrough) / 書き換え (rewrite) / 全mock (m
    LINE アプリ（実通信の一部通過・書き換え）
 2. linejs-app / linejs クライアント（全mock、plain HTTP）
 
-Node.js >= 22.18、依存ゼロ（Node標準のみ。証明書発行もDER手書き）。
+Node.js >= 22.18、実行時依存ゼロ（Node標準のみ。証明書発行もDER手書き）。
+`@evex-dev/linejs-types` を dependencies に持つが、型定義の
+`import type` 専用で、実行時には読み込まない。
 
 ## 起動
 
@@ -70,8 +72,10 @@ export default defineConfig({
   proxy: { preset: "all-mock" },      // 全部backendで受けてdefaultで振り分ける
   setup(mock) {
     mock.on("talk.getProfile", async (ctx) => {
+      // ctx.args は名前キーstruct（例: { syncReason: "INTERNAL" }）
       const r = await ctx.legy();     // 実legyへ渡してresponseを受ける
-      return r;                       // r.fields を加工して返せる
+      r.success.displayName = "改名"; // 名前キーresultを加工して返せる
+      return r;
     });
     mock.on("square.*", async (ctx) => ctx.mock());  // 組み込みmockへ
   },
@@ -96,11 +100,37 @@ await mock.listen(8917, "127.0.0.1");
   `/LIFF1`→liff、ログイン系→auth）。`talk.*` / `*` ワイルドカード可、
   複数登録は登録順チェーン。`on` は解除関数を返し、`mock.off(key, handler)`
   もある。`reset()` でハンドラは消えない。
-- ctx: `service/method/path/enc/args/arg1/authToken/state/instance/signal/
-  headers` と `next/mock/legy/result/exception`。`ctx.mock({args})` /
-  `ctx.legy({args})` で引数差し替え可（legyは再encodeして転送）。
-  戻り値は `RpcResult`（`{fields}` / `{exception:[code,reason]}` 等、
-  fieldsはNestedArray）。`undefined` 返却は `next()` 素通し、throwは500。
+- ctx: `service/method/path/enc/args/arg1/rawArgs/typed/authToken/state/
+  instance/signal/headers` と
+  `next/mock/legy/nextRaw/mockRaw/legyRaw/result/exception`。
+- 引数と結果は既定で名前キーstructに変換される（`typed: true`）。
+  `ctx.args` は名前キー（ネストstruct・list/set/map要素も再帰変換、
+  enumは名前文字列で未知値は数値のまま、binaryはBuffer、i64は
+  number|bigint）、`ctx.arg1` はfield id 1の値（無ければ `undefined`）、
+  `ctx.rawArgs` は変換前のfield idキーstruct。`ctx.mock()` /
+  `ctx.legy()` / `ctx.next()` の戻りも名前キーresultで、例外応答は
+  throwせず `{ e: { code, reason } }` の形で返る
+  （TApplicationExceptionは `{ appException: [message, type] }`）。
+  ハンドラの戻り値も名前キーresultを直接返せる（フィールドは任意の
+  深さで省略可。`ctx.result({...})` でも同じ）。従来の `RpcResult`
+  （`{fields}` NestedArray / `{exception:[code,reason]}` 等）も受理し、
+  `ctx.exception(code, reason)` も使える。`undefined` 返却は
+  `next()` 素通し、throwは500。
+- 引数差し替えは `ctx.mock({args})` / `ctx.legy({args})` に名前キー
+  structを渡す（legyは再encodeして転送）。field idキーで渡す場合は
+  `{rawArgs}`。従来のNestedArray形式の結果が要る場合は
+  `ctx.mockRaw()` / `ctx.legyRaw()` / `ctx.nextRaw()`。
+- スキーマに無いメソッド（未知・compact・対応表に無いpath）と
+  args変換に失敗した場合はfield id形式のままハンドラが呼ばれる
+  （`ctx.typed === false` で判別。ワイルドカード登録でも実メソッドに
+  スキーマがあれば変換される）。スキーマに無いfield idは数字キーの
+  まま併記して保持され、戻り値に含めればそのままwireへ戻る。
+  名前キー戻り値にスキーマに無い名前キーを含めるとエラー、型不一致も
+  throwして500になる。
+- `createLegyMock({ typed: false })` / `defineConfig({ typed: false, ... })`
+  で全体をfield id形式にする。`ctx.args` はfield idキー、
+  `ctx.arg1` は `args[1] ?? {}`、戻り値は `RpcResult`、
+  `ctx.mock()` 等は `ctx.mockRaw()` 等と同一になる。
 - `default: "legy"` では未登録RPCも実legyへ転送される。転送失敗はthrowで
   伝わり、自動でmockへは落ちない。proxy側でpassthroughされたフローは
   backendに来ないためハンドラも効かない（全部受けるならpreset `all-mock`）。
@@ -108,8 +138,14 @@ await mock.listen(8917, "127.0.0.1");
   できた分はハンドラ可だが `ctx.legy()` は再暗号化不可でエラー。
   compact（`/CA5`・`/ECA5`）は非thrift形式のためハンドラ対象外。
 - 型定義同梱（`types/index.d.ts`）。`mock.on` のキーは既知111キーの
-  unionで補完が効く（未知キーも許容）。キー一覧は
-  `npm run gen:rpc-keys` で再生成。
+  unionで補完が効く（未知キーも許容）。配線済みメソッドのキーでは
+  handlerのctxがキーから `MockCtx<Args, Results>` に推論され、
+  `ctx.args` のフィールド名・`ctx.mock()` の戻り・名前キー戻り値が
+  型チェックされる（struct型は `@evex-dev/linejs-types` の
+  `import type`。対応表は `types/rpc-typed.d.ts`、キー一覧は
+  `types/rpc-keys.d.ts`、どちらも生成物）。ワイルドカード・未知キーは
+  field id形式の `RpcContext` 型になる。JS+JSDocでも推論が効き、
+  `MockCtx<Args, Results>` の明示注釈も書ける。
 
 ## プリセットとルール
 
@@ -529,8 +565,9 @@ import { createMockFetch } from "./src/client-fetch.mjs";
 
 ## 型チェック（JSDoc + linejs-types）
 
-runtime依存はゼロのまま、`@evex-dev/linejs-types`（devDependency）を
-JSDocの型として使う。内部struct型は `src/types.mjs` に集約し
+runtime依存はゼロのまま、`@evex-dev/linejs-types`（dependenciesに
+あるが `import type` のみで実行時は読み込まない）をJSDocの型として使う。
+内部struct型は `src/types.mjs` に集約し
 （`MockMessage` / `MockSquare` / `MockNote` 等、linejs-types の
 `Message` / `Square` / `Profile` 等を基に内部都合の差分を明記）、
 seed・server の struct生成と RPCハンドラ、thrift codec の入出力に
@@ -538,7 +575,7 @@ seed・server の struct生成と RPCハンドラ、thrift codec の入出力に
 エディタ補完は `tsconfig.json`（`src/` + `bin/` を include）で効く。
 
 ```sh
-npm install        # devDependency（型のみ）を取得
+npm install        # 依存（型のみ）とdevDependencyを取得
 npm run typecheck  # tsc --noEmit（allowJs + checkJs）
 ```
 
