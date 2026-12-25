@@ -24,6 +24,7 @@
 		"test": "node --test --test-concurrency=1 test/*.test.mjs",
 		"start:proxy": "node ./bin/legy-mock-proxy.mjs start",
 		"gen:rpc-keys": "node scripts/gen-rpc-keys.mjs",
+		"gen:thrift-schema": "node scripts/gen-thrift-schema.mjs",
 		"typecheck": "tsc --noEmit && tsc --noEmit --skipLibCheck false --strict --target ES2022 --module ESNext --moduleResolution bundler --types node types/index.d.ts"
 	},
 	"type": "module",
