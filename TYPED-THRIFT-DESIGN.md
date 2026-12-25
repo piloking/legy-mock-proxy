@@ -1,5 +1,9 @@
 # 型付きthrift変換 仕様書（案）
 
+> v0.7.0で実装済み。ただし有効化は本書のopt-in案でなく **typed既定true**
+> （`typed: false` で従来fid形式）。以下の「opt-in」「既定false」記述は
+> 提案時のもので、実装は既定が逆である点だけ異なる。
+
 legy-mock-proxy v0.6.0（`1b18647`）の次段階。`mock.on("talk.getProfile", handler)` で
 ctx が `MockCtx<getProfile_args, getProfile_result>` 型を持ち、args / 戻り値 /
 `ctx.mock()` / `ctx.legy()` の結果がフィールド名キーで受け渡しできるようにする。
