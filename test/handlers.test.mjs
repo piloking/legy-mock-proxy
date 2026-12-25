@@ -1,6 +1,11 @@
 // mock.on handler chain / ctx.mock / ctx.legy / default routing.
 // Self-contained raw-thrift tests: the "upstream legy" is always a
 // second LegyMock instance on loopback, never a real server.
+//
+// These tests pin the fid-keyed handler form, so start() defaults to
+// typed: false; the typed (name-keyed, default-on) form is covered by
+// test/typed.test.mjs, including typed equivalents of the ctx.mock /
+// ctx.legy加工 and args差し替え cases below.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -20,7 +25,7 @@ import {
 import { fetchLegyPublicKey } from "../src/client-fetch.mjs";
 
 async function start(t, options) {
-	const mock = await createLegyMock(options).listen(0);
+	const mock = await createLegyMock({ typed: false, ...options }).listen(0);
 	t.after(() => mock.close());
 	return mock;
 }
@@ -133,6 +138,11 @@ test("handler overrides with an exception; ctx shape", async (t) => {
 	assert.equal(seen.enc, false);
 	assert.deepEqual(seen.args, {});
 	assert.deepEqual(seen.arg1, {});
+	assert.equal(seen.typed, false);
+	assert.equal(seen.rawArgs, seen.args);
+	assert.equal(typeof seen.mockRaw, "function");
+	assert.equal(typeof seen.legyRaw, "function");
+	assert.equal(typeof seen.nextRaw, "function");
 	assert.equal(seen.authToken, token);
 	assert.equal(seen.state, mock.state);
 	assert.equal(seen.instance, mock);

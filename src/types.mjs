@@ -40,6 +40,8 @@
  * @property {[number, string]} [exception] [code, reason]
  * @property {NestedArray} [exceptionFields]
  * @property {[string, number]} [appException] TApplicationException [message, type]
+ * @property {boolean} [aborted] client disconnected while held;
+ *   no response is sent
  */
 
 /**
@@ -414,16 +416,25 @@
 
 /**
  * Options for ctx.mock({ args }) / ctx.legy({ args }): replacement
- * arguments as a field-id-keyed struct (same shape as ctx.args).
- * Without it, the original request arguments/body are used as-is;
- * mutating ctx.args in place does not change what mock/legy/next
- * receive, pass { args: ctx.args } after mutating.
+ * arguments in the same shape as ctx.args (field-name-keyed in typed
+ * form, field-id-keyed in fid form; the *Raw delegates always take
+ * field-id-keyed args). { rawArgs } is the fid-keyed escape hatch in
+ * typed form. Without either, the original request arguments/body are
+ * used as-is; mutating ctx.args in place does not change what
+ * mock/legy/next receive, pass { args: ctx.args } after mutating.
  * @typedef {object} RpcDelegateOptions
- * @property {ThriftStruct} [args]
+ * @property {any} [args]
+ * @property {ThriftStruct} [rawArgs]
  */
 
 /**
  * Context handed to an RPC handler registered with mock.on(...).
+ * In typed form (the default, when the RPC has a schema) args and
+ * delegate results are field-name-keyed structs and a name-keyed
+ * result struct may be returned directly; in fid form (typed: false,
+ * or no schema for the RPC) everything is field-id-keyed / RpcResult.
+ * The published types (types/index.d.ts) narrow Args/Results per
+ * handler key; this JSDoc shape is the un-narrowed form.
  * @typedef {object} RpcContext
  * @property {string} service service name from the path ("talk",
  *   "square", "sync", "poll", "channel", "shop", "bot", "liff",
@@ -433,8 +444,14 @@
  * @property {boolean} enc arrived via the /enc encrypted transport
  *   (mock-key decrypted; ctx.legy() then throws, it cannot
  *   re-encrypt for the real legy)
- * @property {ThriftStruct} args decoded arguments, field-id keyed
- * @property {any} arg1 args[1] ?? {} (most RPCs' request struct)
+ * @property {any} args decoded arguments: field-name-keyed in typed
+ *   form (unknown fids keep numeric keys), field-id-keyed in fid form
+ * @property {any} arg1 typed form: the fid-1 field's value, undefined
+ *   when absent; fid form: args[1] ?? {} (most RPCs' request struct)
+ * @property {ThriftStruct} rawArgs decoded arguments, field-id keyed
+ *   (the conversion source in typed form; same object as args in
+ *   fid form)
+ * @property {boolean} typed whether this dispatch is in typed form
  * @property {string | undefined} authToken x-line-access (handler
  *   use only; never logged)
  * @property {Record<string, any>} state mock internal state (seed,
@@ -444,24 +461,50 @@
  * @property {AbortSignal} [signal] aborts on client disconnect
  * @property {Record<string, string | string[] | undefined>} headers
  *   original request headers (outer headers for /enc)
- * @property {() => Promise<RpcResult>} next next handler in the
- *   chain, or the standard processing (default/defaults routing) at
- *   the end; runs at most once, repeat calls return the same promise
- * @property {(options?: RpcDelegateOptions) => Promise<RpcResult>} mock
+ * @property {() => Promise<any>} next next handler in the chain, or
+ *   the standard processing (default/defaults routing) at the end;
+ *   runs at most once, repeat calls return the same promise. Result
+ *   is name-keyed in typed form (exceptions as { e: {...} },
+ *   appException as { appException }), RpcResult in fid form
+ * @property {() => Promise<RpcResult>} nextRaw ctx.next() as RpcResult
+ * @property {(options?: RpcDelegateOptions) => Promise<any>} mock
  *   builtin mock implementation; callable any number of times
- * @property {(options?: RpcDelegateOptions) => Promise<RpcResult>} legy
+ * @property {(options?: RpcDelegateOptions) => Promise<RpcResult>} mockRaw
+ *   ctx.mock() as RpcResult (fid { args } replacement)
+ * @property {(options?: RpcDelegateOptions) => Promise<any>} legy
  *   forward to the upstream legy and decode its response; callable
  *   any number of times (each call is a real request), throws on
  *   connection failure / timeout / non-thrift response
- * @property {(fields: NestedArray) => RpcResult} result success result
+ * @property {(options?: RpcDelegateOptions) => Promise<RpcResult>} legyRaw
+ *   ctx.legy() as RpcResult (fid { args } replacement)
+ * @property {(namedOrFields: any) => any} result typed form: a
+ *   name-keyed result struct (returned as-is for the dispatch to
+ *   convert) or a legacy NestedArray ({ fields }); fid form:
+ *   NestedArray success fields
  * @property {(code: number, reason: string) => RpcResult} exception
  *   service exception result (wire shape follows the service)
  */
 
 /**
- * RPC handler: return an RpcResult to answer, undefined to pass to
- * ctx.next(), or throw to answer HTTP 500.
- * @typedef {(ctx: RpcContext) => Promise<RpcResult | undefined> | RpcResult | undefined} RpcHandler
+ * Typed handler context, narrowed by the handler key in the published
+ * types. JSDoc mirror of MockCtx<Args, Results>.
+ * @template [Args=any]
+ * @template [Results=any]
+ * @typedef {Omit<RpcContext, "args" | "arg1" | "next" | "mock" | "legy" | "result"> & {
+ *   args: Args,
+ *   arg1: any,
+ *   next: () => Promise<Results>,
+ *   mock: (options?: RpcDelegateOptions) => Promise<Results>,
+ *   legy: (options?: RpcDelegateOptions) => Promise<Results>,
+ *   result: (named: Results) => Results,
+ * }} MockCtx
+ */
+
+/**
+ * RPC handler: return a name-keyed result struct (typed form) or an
+ * RpcResult to answer, undefined to pass to ctx.next(), or throw to
+ * answer HTTP 500.
+ * @typedef {(ctx: RpcContext) => Promise<RpcResult | Record<string, any> | undefined> | RpcResult | Record<string, any> | undefined} RpcHandler
  */
 
 /**
@@ -473,6 +516,8 @@
  *   with no handler and for the end of a handler chain
  * @property {Record<string, "mock" | "legy">} [defaults] per-service
  *   ("square") or per-method ("talk.sendMessage") override of default
+ * @property {boolean} [typed] field-name-keyed handler args/results
+ *   (default true; false keeps the fid-keyed form)
  * @property {UpstreamOptions} [upstream]
  * @property {Record<string, any>} [mock] mock options (port, host,
  *   qrPinCode, email, password, log, ...)

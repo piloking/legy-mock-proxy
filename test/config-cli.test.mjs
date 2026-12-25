@@ -227,6 +227,56 @@ test("config.js setup mock.on handler answers a raw thrift RPC", { timeout: 3000
 	assert.equal(profile.data[0][20], "handler-profile", "setup-registered handler answered getProfile");
 });
 
+test("config.js typed: default name-keyed handler, typed:false fid handler", { timeout: 30000 }, async (t) => {
+	const dir = tempDir(t);
+	const rpcProfile = async (baseUrl) => {
+		const res = await fetch(baseUrl + "/S4", {
+			method: "POST",
+			headers: { "content-type": "application/x-thrift" },
+			body: writeMessage([[8, 1, 7]], "getProfile", 4),
+		});
+		assert.equal(res.status, 200);
+		return readMessage(Buffer.from(await res.arrayBuffer()));
+	};
+
+	// Default (no typed key): name-keyed args and result.
+	writeFileSync(
+		join(dir, "typed.mjs"),
+		`export default {
+			mock: { port: 0, host: "127.0.0.1" },
+			setup(mock) {
+				mock.on("talk.getProfile", (ctx) => ({
+					success: { displayName: "typed=" + ctx.typed + " reason=" + ctx.args.syncReason },
+				}));
+			},
+		};
+		`,
+	);
+	const typedCli = startCli(t, ["--config", "typed.mjs"], dir);
+	const typedProfile = await rpcProfile(await typedCli.backend());
+	assert.equal(typedProfile.data[0][20], "typed=true reason=INTERNAL");
+	await typedCli.stop();
+
+	// typed: false in config.js: fid-keyed args, RpcResult return.
+	writeFileSync(
+		join(dir, "fid.mjs"),
+		`export default {
+			typed: false,
+			mock: { port: 0, host: "127.0.0.1" },
+			setup(mock) {
+				mock.on("talk.getProfile", (ctx) => ctx.result(
+					[[12, 0, [[11, 20, "typed=" + ctx.typed + " fid1=" + ctx.args[1]]]]],
+				));
+			},
+		};
+		`,
+	);
+	const fidCli = startCli(t, ["--config", "fid.mjs"], dir);
+	const fidProfile = await rpcProfile(await fidCli.backend());
+	assert.equal(fidProfile.data[0][20], "typed=false fid1=7");
+	await fidCli.stop();
+});
+
 test("config.js proxy section starts proxy without subcommand", { timeout: 30000 }, async (t) => {
 	const dir = tempDir(t);
 	writeFileSync(
@@ -475,6 +525,7 @@ test("invalid config files fail with a clear error", { timeout: 30000 }, async (
 		["no-default.mjs", "export const config = {};\n", /no default export/],
 		["number.mjs", "export default 42;\n", /default export must be a config object/],
 		["bad-default.mjs", 'export default { default: "sideways" };\n', /default must be "mock" or "legy"/],
+		["bad-typed.mjs", 'export default { typed: "yes" };\n', /typed must be a boolean/],
 		["rules.txt", "{}\n", /unsupported --config extension/],
 		["broken.json", "{not json\n", /failed to load config/],
 	];
