@@ -49,7 +49,10 @@
 // - Library use: mock.on("service.method" | "service.*" | "*",
 //   handler) intercepts thrift RPCs (override / wrap via ctx.next(),
 //   ctx.mock(), ctx.legy() upstream forwarding); createLegyMock
-//   default/defaults pick the standard processing per RPC. See
+//   default/defaults pick the standard processing per RPC. Handler
+//   args/results are field-name-keyed by default (typed: true, see
+//   src/typed.mjs); typed: false keeps the fid-keyed form, and RPCs
+//   without a schema fall back to fid form either way. See
 //   src/handlers.mjs and CONFIG-DESIGN.md.
 // - QR login approval is controllable via /__mock__/qr-login
 //   (immediate default / manual hold + approve / expired Timeout,
@@ -95,6 +98,14 @@ import {
 	resolveUpstreamTarget,
 	serviceForPath,
 } from "./handlers.mjs";
+import {
+	fidToNamed,
+	namedResultToRpcResult,
+	namedToFid,
+	rpcResultToNamed,
+	rpcSchemaFor,
+	schemaFields,
+} from "./typed.mjs";
 
 export { SERVICE_FOR_PATH, SERVICE_PATHS, serviceForPath } from "./handlers.mjs";
 
@@ -145,6 +156,11 @@ export { SERVICE_FOR_PATH, SERVICE_PATHS, serviceForPath } from "./handlers.mjs"
  * @property {UpstreamOptions} [upstream] ctx.legy() / default "legy"
  *   destination. Default: the proxy's original Host header when the
  *   flow came through the proxy, else https://legy-jp.line-apps.com.
+ * @property {boolean} [typed] handler args/results in field-name-keyed
+ *   form (ctx.args named, ctx.rawArgs fid-keyed, name-keyed results
+ *   accepted and returned by ctx.mock()/legy()/next()). Default true.
+ *   false keeps the fid-keyed form throughout; RPCs without a schema
+ *   use fid form either way (ctx.typed === false).
  */
 
 /**
@@ -470,6 +486,11 @@ export class LegyMock {
 				);
 			}
 		}
+		if (options.typed !== undefined && typeof options.typed !== "boolean") {
+			throw new TypeError(
+				`createLegyMock: typed must be a boolean, got ${JSON.stringify(options.typed)}`,
+			);
+		}
 		if (options.upstream !== undefined) {
 			const { protocol, host, port, timeoutMs } = options.upstream;
 			if (protocol !== undefined && protocol !== "http" && protocol !== "https") {
@@ -505,6 +526,7 @@ export class LegyMock {
 			default: options.default ?? "mock",
 			defaults: { ...(options.defaults ?? {}) },
 			upstream: options.upstream ? { ...options.upstream } : undefined,
+			typed: options.typed ?? true,
 		};
 		this.legyKeys = generateLegyKeyPair();
 		// RSA keypair for email-login credentials (getRSAKeyInfo).
@@ -5120,7 +5142,8 @@ export class LegyMock {
 		if (!ok) {
 			throw new TypeError(
 				`handler for ${service}.${method} returned an invalid RpcResult; `
-				+ "return ctx.result(fields), ctx.exception(code, reason), "
+				+ "return a name-keyed result object (typed form), "
+				+ "ctx.result(fields), ctx.exception(code, reason), "
 				+ "a ctx.mock()/ctx.legy()/ctx.next() result, or undefined",
 			);
 		}
@@ -5180,16 +5203,91 @@ export class LegyMock {
 		const matched = this.#rpcHandlers.filter(
 			(entry) => handlerKeyMatches(entry.key, service, name),
 		);
+		// Typed (name-keyed) handler form, the default: convert args
+		// once per dispatch when the RPC has a schema. No schema (or
+		// typed: false) keeps the fid form; an args conversion failure
+		// (wire data disagreeing with the schema) also falls back to
+		// fid form with a warning instead of failing the RPC
+		// (fail-open). Handler return conversion is fail-closed: a
+		// name-keyed result that does not convert throws -> HTTP 500.
+		const schema = this.options.typed ? rpcSchemaFor(service, name) : undefined;
+		let typed = schema !== undefined;
+		let namedArgs;
+		if (schema) {
+			try {
+				namedArgs = fidToNamed(schema.args, data ?? {});
+			} catch (err) {
+				typed = false;
+				console.warn(
+					`[legy-mock-proxy] typed args conversion failed for `
+					+ `${service}.${name} (${path}), falling back to fid form: `
+					+ `${err?.message ?? err}`,
+				);
+			}
+		}
+		// ctx.arg1 in typed form is the fid-1 field's value (the
+		// request struct for most RPCs), undefined when absent; the
+		// fid form keeps args[1] ?? {}.
+		const arg1Field = typed
+			? schemaFields(schema.args)?.find((field) => field.fid === 1)
+			: undefined;
+		const typedArg1 = typed
+			? (arg1Field ? namedArgs[arg1Field.name] : namedArgs[1])
+			: undefined;
+		// Delegate options -> fid-plain { args } for runMock /
+		// #forwardLegy. Typed form: { args } is name-keyed and
+		// { rawArgs } is the fid escape hatch; the *Raw delegates take
+		// fid { args } (or { rawArgs }). Fid form passes options
+		// through untouched, exactly as before typed existed.
+		const delegateOptions = (options, raw, label) => {
+			if (!typed) return options;
+			if (options?.args !== undefined && options?.rawArgs !== undefined) {
+				throw new TypeError(`${label}: pass either { args } or { rawArgs }, not both`);
+			}
+			const fidArgs = options?.rawArgs ?? (raw ? options?.args : undefined);
+			if (fidArgs !== undefined) {
+				if (!fidArgs || typeof fidArgs !== "object" || Array.isArray(fidArgs)) {
+					throw new TypeError(
+						`${label}: ${options?.rawArgs !== undefined ? "rawArgs" : "args"} `
+						+ "must be a field-id-keyed struct object",
+					);
+				}
+				return { args: fidArgs };
+			}
+			if (options?.args !== undefined) {
+				return { args: namedToFid(schema.args, options.args) };
+			}
+			return undefined;
+		};
+		const nameResult = (result) => typed
+			? rpcResultToNamed(schema.result, result)
+			: result;
 		const runChain = async (index) => {
 			if (index >= matched.length) return runStandard();
 			let nextPromise;
+			let nextNamedPromise;
+			const rawNext = () => {
+				// One execution, shared promise: calling next()
+				// twice (or returning undefined after calling it)
+				// must not run the rest of the chain twice. The
+				// catch branch keeps a fire-and-forget next()
+				// from becoming an unhandled rejection; awaiters
+				// still see the rejection on the shared promise.
+				if (!nextPromise) {
+					nextPromise = runChain(index + 1);
+					nextPromise.catch(() => {});
+				}
+				return nextPromise;
+			};
 			const ctx = {
 				service,
 				method: name,
 				path,
 				enc: forwardInfo.enc,
-				args: data,
-				arg1: data?.[1] ?? {},
+				args: typed ? namedArgs : data,
+				arg1: typed ? typedArg1 : data?.[1] ?? {},
+				rawArgs: data,
+				typed,
 				authToken,
 				state: this.state,
 				// The design draft used ctx.mock for both the instance
@@ -5199,26 +5297,43 @@ export class LegyMock {
 				signal: info.signal,
 				headers: forwardInfo.headers,
 				next: () => {
-					// One execution, shared promise: calling next()
-					// twice (or returning undefined after calling it)
-					// must not run the rest of the chain twice. The
-					// catch branch keeps a fire-and-forget next()
-					// from becoming an unhandled rejection; awaiters
-					// still see the rejection on the shared promise.
-					if (!nextPromise) {
-						nextPromise = runChain(index + 1);
-						nextPromise.catch(() => {});
+					if (!nextNamedPromise) {
+						nextNamedPromise = rawNext().then(nameResult);
+						nextNamedPromise.catch(() => {});
 					}
-					return nextPromise;
+					return nextNamedPromise;
 				},
-				mock: (options) => runMock(options),
-				legy: (options) => this.#forwardLegy(forwardInfo, options),
-				result: (fields) => ({ fields }),
+				nextRaw: () => rawNext(),
+				mock: async (options) =>
+					nameResult(await runMock(delegateOptions(options, false, "ctx.mock"))),
+				mockRaw: async (options) =>
+					runMock(delegateOptions(options, true, "ctx.mockRaw")),
+				legy: async (options) => nameResult(await this.#forwardLegy(
+					forwardInfo, delegateOptions(options, false, "ctx.legy"),
+				)),
+				legyRaw: async (options) => this.#forwardLegy(
+					forwardInfo, delegateOptions(options, true, "ctx.legyRaw"),
+				),
+				result: (namedOrFields) => {
+					// Typed form: a name-keyed result object (or an
+					// RpcResult) passes through for the dispatch to
+					// convert; a bare NestedArray keeps the legacy
+					// { fields } meaning. Fid form is { fields } only.
+					if (typed && !Array.isArray(namedOrFields)) {
+						return namedOrFields ?? {};
+					}
+					return { fields: namedOrFields };
+				},
 				exception: (code, reason) => this.#serviceException(service, code, reason),
 			};
 			const result = await matched[index].handler(ctx);
-			if (result === undefined) return ctx.next();
-			return result;
+			if (result === undefined) return rawNext();
+			// Normalize to RpcResult for the caller (the next handler
+			// up the chain names it again via ctx.next(), the dispatch
+			// encodes it). RpcResult returns pass through; name-keyed
+			// results convert, throwing on unknown names / type
+			// mismatches.
+			return typed ? namedResultToRpcResult(schema.result, result) : result;
 		};
 		try {
 			const result = this.#assertRpcResult(await runChain(0), service, name);

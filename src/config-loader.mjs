@@ -7,6 +7,8 @@
 //   {
 //     default: "mock" | "legy",          // standard RPC handling
 //     defaults: { "square": "legy", "talk.sendMessage": "mock" },
+//     typed: true,                       // name-keyed handler args/results
+//                                        // (default true; false = fid form)
 //     upstream: { protocol, host, port, insecure, timeoutMs },
 //     mock: { port, host, qrPinCode, email, password, emailPinCode,
 //             log, acceptQrCertificate, forceRefreshOnce },
@@ -31,6 +33,7 @@ import { PRESETS } from "./rules.mjs";
  * @property {boolean} [log]
  * @property {boolean} [acceptQrCertificate]
  * @property {boolean} [forceRefreshOnce]
+ * @property {boolean} [typed] fallback for the top-level typed key
  */
 /** @typedef {object} ProxyConfigSection
  * @property {string} [preset]
@@ -54,6 +57,8 @@ import { PRESETS } from "./rules.mjs";
 /** @typedef {object} LegyMockProxyConfig
  * @property {DefaultMode} [default]
  * @property {Record<string, DefaultMode>} [defaults]
+ * @property {boolean} [typed] name-keyed handler args/results
+ *   (default true; false keeps the fid-keyed form)
  * @property {{ protocol?: string, host?: string, port?: number,
  *   insecure?: boolean, timeoutMs?: number }} [upstream]
  * @property {MockConfigSection | false | null} [mock]
@@ -171,6 +176,9 @@ function validateConfig(config, path) {
 			}
 		}
 	}
+	if (config.typed !== undefined && typeof config.typed !== "boolean") {
+		fail(`typed must be a boolean, got ${JSON.stringify(config.typed)}`);
+	}
 	if (config.upstream !== undefined && !isObject(config.upstream)) {
 		fail(`upstream must be an object, got ${describe(config.upstream)}`);
 	}
@@ -187,7 +195,7 @@ function validateConfig(config, path) {
 	for (const key of ["host", "qrPinCode", "email", "password", "emailPinCode"]) {
 		if (mock[key] !== undefined && typeof mock[key] !== "string") fail(`mock.${key} must be a string`);
 	}
-	for (const key of ["log", "acceptQrCertificate", "forceRefreshOnce"]) {
+	for (const key of ["log", "acceptQrCertificate", "forceRefreshOnce", "typed"]) {
 		if (mock[key] !== undefined && typeof mock[key] !== "boolean") fail(`mock.${key} must be a boolean`);
 	}
 	const proxy = /** @type {ProxyConfigSection} */ (isObject(config.proxy) ? config.proxy : {});
@@ -338,6 +346,9 @@ export function resolveSettings({ loaded, flags, env = {}, cwd = process.cwd(), 
 		log: flags.log || (mockCfg.log ?? false),
 		...(config?.default !== undefined ? { default: config.default } : {}),
 		...(config?.defaults !== undefined ? { defaults: config.defaults } : {}),
+		...((config?.typed ?? mockCfg.typed) !== undefined
+			? { typed: config?.typed ?? mockCfg.typed }
+			: {}),
 		...(config?.upstream !== undefined ? { upstream: config.upstream } : {}),
 	};
 
@@ -386,6 +397,7 @@ export function resolveSettings({ loaded, flags, env = {}, cwd = process.cwd(), 
 		configKind: loaded?.kind ?? null,
 		defaultMode: config?.default ?? "mock",
 		defaults: config?.defaults,
+		typed: config?.typed ?? mockCfg.typed ?? true,
 		setup: config?.setup,
 		startProxy,
 		proxySuppressed: wouldStartProxy && flags.noProxy,

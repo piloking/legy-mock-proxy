@@ -1,12 +1,17 @@
 // Public type definitions for legy-mock-proxy (package "." entry,
-// src/server.mjs). Hand-written to match CONFIG-DESIGN.md; the known
-// handler-key list lives in ./rpc-keys.d.ts (generated, do not edit
-// by hand — run `npm run gen:rpc-keys`).
+// src/server.mjs). Hand-written to match CONFIG-DESIGN.md and
+// TYPED-THRIFT-DESIGN.md; the known handler-key list lives in
+// ./rpc-keys.d.ts and the key -> [args, result] type map in
+// ./rpc-typed.d.ts (both generated, do not edit by hand). The
+// args/result struct types themselves come from
+// @evex-dev/linejs-types via `import type` only — nothing from that
+// package is loaded at runtime.
 
 import type { Server } from "node:http";
 import type { KnownRpcKey, RpcKey, RpcService } from "./rpc-keys.js";
+import type { RpcTypeMap, TypedRpcKey } from "./rpc-typed.js";
 
-export type { KnownRpcKey, RpcKey, RpcService };
+export type { KnownRpcKey, RpcKey, RpcService, RpcTypeMap, TypedRpcKey };
 
 /** Thrift field tuple: [thriftType, fieldId, value]. */
 export type ThriftField = [number, number, any];
@@ -33,6 +38,21 @@ export interface RpcResult {
 /** Where an RPC with no (further) handler goes. */
 export type RpcDefault = "mock" | "legy";
 
+/**
+ * Recursively optional struct. The linejs-types interfaces mark
+ * every field required, but thrift fields are all optional on the
+ * wire, so values a handler constructs (a result struct, replaced
+ * args) may omit fields at any depth; omitted fields are not sent.
+ * Binary (Uint8Array/Buffer) and primitive/enum leaves stay as-is.
+ */
+export type DeepPartial<T> = T extends Uint8Array
+	? T
+	: T extends readonly (infer U)[]
+		? DeepPartial<U>[]
+		: T extends object
+			? { [K in keyof T]?: DeepPartial<T[K]> }
+			: T;
+
 /** Real-legy upstream for ctx.legy() / default: "legy" forwarding. */
 export interface UpstreamOptions {
 	protocol?: "https" | "http";
@@ -57,6 +77,16 @@ export interface LegyMockOptions {
 	/** Per-service / per-"service.method" overrides of `default`. */
 	defaults?: Record<string, RpcDefault>;
 	upstream?: UpstreamOptions;
+	/**
+	 * Name-keyed (typed) thrift conversion for handler ctx/args and
+	 * results. Default true: ctx.args is the args struct keyed by
+	 * field name, and ctx.mock()/legy()/next() resolve to the
+	 * name-keyed result struct (see MockCtx). Set false for the
+	 * field-id-keyed form throughout (see RpcContext). Methods with
+	 * no schema fall back to the field-id form either way; check
+	 * ctx.typed inside the handler.
+	 */
+	typed?: boolean;
 }
 
 /**
@@ -97,8 +127,8 @@ export interface MockState {
 	[key: string]: any;
 }
 
-/** Context passed to an RPC handler registered with mock.on(). */
-export interface RpcContext {
+/** Fields common to RpcContext and MockCtx. */
+interface RpcContextBase {
 	/** Service name decided by the request path, e.g. "talk". */
 	service: RpcService | (string & {});
 	/** Thrift method name, e.g. "getProfile". */
@@ -107,10 +137,6 @@ export interface RpcContext {
 	path: string;
 	/** Whether the RPC arrived via /enc. */
 	enc: boolean;
-	/** Decoded argument struct, keyed by field id. */
-	args: ThriftStruct;
-	/** args[1] ?? {} — the first argument of most RPCs. */
-	arg1: any;
 	/** x-line-access value. Handler-local; never logged. */
 	authToken?: string;
 	/** Mock internal state, directly mutable. */
@@ -121,32 +147,173 @@ export interface RpcContext {
 	signal?: AbortSignal;
 	/** Original request headers (used for legy forwarding; not logged). */
 	headers: Record<string, string | string[] | undefined>;
-	/** Next handler, or the standard handling at the chain end.
-	 * Runs once; repeated calls return the same promise. */
-	next: () => Promise<RpcResult>;
-	/** Built-in mock implementation, optionally with replaced args. */
-	mock: (options?: { args?: ThriftStruct }) => Promise<RpcResult>;
-	/** Forward to the real legy and return its decoded response,
-	 * optionally with replaced args (body is re-encoded). Throws on
-	 * connection failure / timeout / non-thrift response, and for
-	 * /enc RPCs (cannot re-encrypt for the real legy). */
-	legy: (options?: { args?: ThriftStruct }) => Promise<RpcResult>;
-	/** Build a success result from NestedArray fields. */
-	result: (fields: NestedArray) => RpcResult;
-	/** Build a thrift exception result. */
+	/** Build a thrift exception result (service-specific wire shape). */
 	exception: (code: number, reason: string) => RpcResult;
 }
 
 /**
- * RPC handler. Return an RpcResult to answer, or undefined to pass
- * to the next handler / standard handling. Throwing answers 500.
+ * Context passed to an RPC handler in the field-id form: when the
+ * mock was created with `typed: false`, when the method has no
+ * schema to convert with, and for wildcard / unknown handler keys
+ * (where the args/result types cannot be narrowed from the key —
+ * note the runtime still converts when a schema exists, so check
+ * ctx.typed; ctx.args then holds name keys despite this type).
+ */
+export interface RpcContext extends RpcContextBase {
+	/** Decoded argument struct, keyed by field id. */
+	args: ThriftStruct;
+	/** args[1] ?? {} — the first argument of most RPCs. */
+	arg1: any;
+	/** The argument struct before any name-key conversion, keyed by
+	 * field id. Same object as args when ctx.typed is false. */
+	rawArgs: ThriftStruct;
+	/** Whether args/results are in the name-keyed (typed) form. */
+	typed: boolean;
+	/** Next handler, or the standard handling at the chain end.
+	 * Runs once; repeated calls return the same promise. */
+	next: () => Promise<RpcResult>;
+	/** Built-in mock implementation, optionally with replaced args
+	 * (field-id-keyed; `rawArgs` is accepted as an alias). */
+	mock: (options?: {
+		args?: ThriftStruct;
+		rawArgs?: ThriftStruct;
+	}) => Promise<RpcResult>;
+	/** Forward to the real legy and return its decoded response,
+	 * optionally with replaced args (body is re-encoded). Throws on
+	 * connection failure / timeout / non-thrift response, and for
+	 * /enc RPCs (cannot re-encrypt for the real legy). */
+	legy: (options?: {
+		args?: ThriftStruct;
+		rawArgs?: ThriftStruct;
+	}) => Promise<RpcResult>;
+	/** next() in the raw NestedArray form. Same as next() here. */
+	nextRaw: () => Promise<RpcResult>;
+	/** mock() in the raw NestedArray form. Same as mock() here. */
+	mockRaw: (options?: {
+		args?: ThriftStruct;
+		rawArgs?: ThriftStruct;
+	}) => Promise<RpcResult>;
+	/** legy() in the raw NestedArray form. Same as legy() here. */
+	legyRaw: (options?: {
+		args?: ThriftStruct;
+		rawArgs?: ThriftStruct;
+	}) => Promise<RpcResult>;
+	/** Build a success result from NestedArray fields. */
+	result: (fields: NestedArray) => RpcResult;
+}
+
+/**
+ * Context passed to an RPC handler in the name-keyed (typed) form,
+ * the default. mock.on() infers Args/Results from the handler key
+ * via RpcTypeMap, e.g. "talk.getProfile" gives
+ * MockCtx<getProfile_args, getProfile_result>; the struct types
+ * come from @evex-dev/linejs-types (import type only).
+ *
+ * Conversion notes: nested structs and list/set/map elements are
+ * converted recursively; enums are name strings (unknown values
+ * stay numeric); binary stays Buffer, i64 stays number | bigint.
+ * Fields whose field id is not in the schema are kept alongside
+ * under their numeric key (not represented in Args/Results) and
+ * round-trip to the wire if left in a returned result. Struct
+ * fields are all optional on the wire even where the linejs-types
+ * interface marks them required, so a field may be undefined at
+ * runtime. A TApplicationException response is returned as
+ * `{ appException: [message, type] }`, outside the Results type.
+ */
+export interface MockCtx<Args = ThriftStruct, Results = RpcResult>
+	extends RpcContextBase {
+	/** Argument struct keyed by field name. */
+	args: Args;
+	/** Value of the field-id-1 field, or undefined when absent. */
+	arg1: Args[keyof Args] | undefined;
+	/** The argument struct before conversion, keyed by field id. */
+	rawArgs: ThriftStruct;
+	/** Whether args/results are in the name-keyed (typed) form.
+	 * False when the method has no schema or conversion fell back;
+	 * args is then field-id-keyed despite the Args type. */
+	typed: boolean;
+	/** Next handler, or the standard handling at the chain end,
+	 * as a name-keyed result struct. Runs once; repeated calls
+	 * return the same promise. Exception responses resolve as
+	 * `{ e: { ... } }`, they do not throw. */
+	next: () => Promise<Results>;
+	/** Built-in mock implementation as a name-keyed result struct,
+	 * optionally with replaced args: name-keyed via `args`, or
+	 * field-id-keyed via `rawArgs`. */
+	mock: (options?: {
+		args?: DeepPartial<Args>;
+		rawArgs?: ThriftStruct;
+	}) => Promise<Results>;
+	/** Forward to the real legy and return its response as a
+	 * name-keyed result struct, optionally with replaced args
+	 * (name-keyed via `args`, field-id-keyed via `rawArgs`; the
+	 * body is re-encoded). Throws on connection failure / timeout /
+	 * non-thrift response, and for /enc RPCs (cannot re-encrypt
+	 * for the real legy). */
+	legy: (options?: {
+		args?: DeepPartial<Args>;
+		rawArgs?: ThriftStruct;
+	}) => Promise<Results>;
+	/** next() in the raw NestedArray (RpcResult) form. */
+	nextRaw: () => Promise<RpcResult>;
+	/** mock() in the raw NestedArray (RpcResult) form; replaced
+	 * args are field-id-keyed (`args`, or its alias `rawArgs`). */
+	mockRaw: (options?: {
+		args?: ThriftStruct;
+		rawArgs?: ThriftStruct;
+	}) => Promise<RpcResult>;
+	/** legy() in the raw NestedArray (RpcResult) form; replaced
+	 * args are field-id-keyed (`args`, or its alias `rawArgs`). */
+	legyRaw: (options?: {
+		args?: ThriftStruct;
+		rawArgs?: ThriftStruct;
+	}) => Promise<RpcResult>;
+	/** Wrap a name-keyed result struct (equivalent to returning it
+	 * directly), or build a success result from NestedArray fields. */
+	result: {
+		(result: DeepPartial<Results>): Results;
+		(fields: NestedArray): RpcResult;
+	};
+}
+
+/**
+ * RPC handler in the field-id form. Return an RpcResult to answer,
+ * or undefined to pass to the next handler / standard handling.
+ * Throwing answers 500.
  */
 export type RpcHandler = (
 	ctx: RpcContext,
 ) => Promise<RpcResult | undefined> | RpcResult | undefined;
 
+/**
+ * RPC handler in the name-keyed (typed) form. Return a name-keyed
+ * result struct (e.g. `{ success: { ... } }` or `{ e: { ... } }`;
+ * fields may be omitted at any depth), an RpcResult, or undefined
+ * to pass to the next handler / standard handling. Throwing
+ * answers 500.
+ */
+export type TypedRpcHandler<Args, Results> = (
+	ctx: MockCtx<Args, Results>,
+) =>
+	| Promise<DeepPartial<Results> | RpcResult | undefined>
+	| DeepPartial<Results>
+	| RpcResult
+	| undefined;
+
+/** Typed handler for a known key, with Args/Results from RpcTypeMap. */
+export type RpcHandlerFor<K extends TypedRpcKey> = TypedRpcHandler<
+	RpcTypeMap[K][0],
+	RpcTypeMap[K][1]
+>;
+
 /** config.js shape (see CONFIG-DESIGN.md). All sections optional. */
 export interface MockConfig {
+	/**
+	 * Name-keyed (typed) thrift conversion for handler ctx/args and
+	 * results. Default true; set false for the field-id-keyed form
+	 * throughout. See LegyMockOptions.typed / MockCtx.
+	 */
+	typed?: boolean;
 	/** Standard handling for RPCs without a handler (default "mock"). */
 	default?: RpcDefault;
 	/** Per-service / per-"service.method" overrides of `default`. */
@@ -205,7 +372,7 @@ export class LegyMock {
 			| "log"
 		>
 	> &
-		Pick<LegyMockOptions, "default" | "defaults" | "upstream">;
+		Pick<LegyMockOptions, "default" | "defaults" | "upstream" | "typed">;
 	state: MockState;
 	http: Server;
 	legyKeys: { publicKeyPem: string; privateKeyPem: string };
@@ -220,9 +387,18 @@ export class LegyMock {
 	 * or "*"; multiple handlers per key chain in registration order
 	 * via ctx.next(). Returns an unregister function. Handlers
 	 * survive reset().
+	 *
+	 * For a key in RpcTypeMap the handler ctx is inferred as
+	 * MockCtx<Args, Results> for that method (name-keyed args and
+	 * results; conversion is on unless the mock was created with
+	 * `typed: false`). Wildcard and unknown keys get the
+	 * field-id-form RpcContext type.
 	 */
+	on<K extends TypedRpcKey>(key: K, handler: RpcHandlerFor<K>): () => void;
 	on(key: RpcKey, handler: RpcHandler): () => void;
-	off(key: RpcKey, handler: RpcHandler): void;
+	/** Unregister a handler. Returns whether one was removed. */
+	off<K extends TypedRpcKey>(key: K, handler: RpcHandlerFor<K>): boolean;
+	off(key: RpcKey, handler: RpcHandler): boolean;
 	listen(port?: number, host?: string): Promise<LegyMock>;
 	close(): Promise<void>;
 	/** Reset mock state to the seed (handlers are kept). */

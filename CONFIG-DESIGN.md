@@ -3,6 +3,12 @@
 状態: 実装済み v0.6.0（2026-12-23）。
 実装時の確定・逸脱: ctx.mockは委譲関数、本体はctx.instance（下記ctx定義の
 重複を解消）。compact（/CA5・/ECA5）は非thrift形式のためハンドラ対象外。
+型付きthrift変換（名前キーstructのargs/戻り値、`MockCtx<Args, Results>` 型）は
+v0.7.0で実装。設計は [TYPED-THRIFT-DESIGN.md](TYPED-THRIFT-DESIGN.md)
+（ただし有効化は同書のopt-in案ではなく `typed` 既定trueで、
+`typed: false` のときfield id形式）。本書のctx・戻り値に関する
+field id形式の記述は、`typed: false` 時およびスキーマに無い
+メソッド時の形として読む。
 
 ## 目的
 
@@ -21,8 +27,8 @@
   の巨大switch（method名のみで分岐、pathはほぼ未使用）。
 - proxy側には既に `--hook hook.mjs`（`onRequest`/`onResponse`）と
   `--config rules.json`（ルールJSON）がある。これらは壊さない。
-- runtime依存ゼロ、JSDoc + linejs-types（devDependency）で型チェックする
-  現行方式を維持する。
+- runtime依存ゼロ、JSDoc + linejs-types（dependenciesにあるが
+  `import type` のみ）で型チェックする現行方式を維持する。
 
 ## ライブラリAPI
 
@@ -174,10 +180,9 @@ export default defineConfig({
 
 - REST系（note/album/OBS/LIFF api）のハンドラ登録。thrift RPCのみ。
   必要になったら `mock.onHttp("POST", "/ext/note/...", handler)` を別途設計。
-- 戻り値を型付きstructオブジェクトで書く形。現行codecはNestedArray前提で、
-  struct→wire変換にはthriftスキーマ登録が要るため別段階。
-  第1段階の型付けは「キー（service.method）のリテラル補完 + ctx/configの形」
-  までとする（下記）。
+- 戻り値を型付きstructオブジェクトで書く形は第2段階として
+  [TYPED-THRIFT-DESIGN.md](TYPED-THRIFT-DESIGN.md) で設計し、v0.7.0で
+  実装済み（名前キーargs/戻り値、`typed` 既定true）。
 
 ## config.js
 
@@ -255,10 +260,15 @@ runtime依存ゼロのまま、型は2層で付ける。
    エディタが型を拾うには利用側で `npm i -D legy-mock-proxy` 相当の
    参照が要るが、repo内・相対importでも `// @ts-check` で効く。
 
-ctx.args / 戻り値fields の中身は第1段階では `ThriftStruct` /
-`NestedArray`（field id キー・タプル配列）まで。methodごとの
-引数struct型（linejs-typesの `*Request` 等）への対応付けは、
-キー一覧生成の次段階として分ける。
+ctx.args / 戻り値の中身の型付け（methodごとのargs/result struct型への
+対応付け、`mock.on` キーからの `MockCtx<Args, Results>` 推論）は
+第2段階として [TYPED-THRIFT-DESIGN.md](TYPED-THRIFT-DESIGN.md) で
+設計し、v0.7.0で実装済み。対応表は生成物の `types/rpc-typed.d.ts`
+（`RpcTypeMap` / `TypedRpcKey`）で、struct型は
+`@evex-dev/linejs-types` から `import type` する（そのため同パッケージは
+devDependencyからdependenciesへ移した。実行時importはしない）。
+ワイルドカード・未知キーと `typed: false` 時は従来の `RpcContext`
+（field id形式）の型になる。
 
 ## 実装手順（案）
 
@@ -277,7 +287,8 @@ ctx.args / 戻り値fields の中身は第1段階では `ThriftStruct` /
 ## 決定点（推奨つき）
 
 1. ハンドラ戻り値は NestedArray の `RpcResult`（現行内部形式そのまま）。
-   型付きstruct戻りは別段階。→ 推奨: この形で第1段階。
+   型付きstruct戻りは第2段階（[TYPED-THRIFT-DESIGN.md](TYPED-THRIFT-DESIGN.md)、
+   v0.7.0実装済み）。→ 推奨: この形で第1段階。
 2. REST系ハンドラは第1段階スコープ外。→ 推奨: thriftのみ。
 3. `proxy` 節のあるconfigはサブコマンド無しでもproxy起動。
    → 推奨: 起動する（`--no-proxy` で抑止）。

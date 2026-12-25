@@ -2,7 +2,11 @@
 // resolution from the request path, upstream (real legy) target
 // resolution + forwarding, and the plain-struct <-> thrift conversions
 // ctx.legy() needs (args replacement re-encode, upstream response
-// decode into an RpcResult).
+// decode into an RpcResult). Everything here works in the fid-keyed
+// plain / RpcResult forms; the typed (field-name-keyed) handler form
+// is converted to and from these by src/typed.mjs in the dispatch
+// (src/server.mjs), so ctx.legy({ args }) name-keyed replacement
+// arrives here already fid-keyed.
 //
 // The handler registry and chain live on LegyMock (src/server.mjs);
 // this module is the stateless helpers around them.
