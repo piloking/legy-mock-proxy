@@ -1750,13 +1750,27 @@ export class LegyMock {
 		];
 	}
 
+	/**
+	 * Contact lookup for getContact / getContacts / V2 / V3: friends
+	 * (incl. the official account) plus non-friend contacts, which
+	 * resolve only here -- never via getAllContactIds /
+	 * getUserFriendIds. Unknown mids stay absent from the response.
+	 * @param {string} mid @returns {MockFriend | undefined}
+	 */
+	#contactOf(mid) {
+		const S = this.state;
+		return S.friends.find((f) => f.mid === mid)
+			?? (S.contacts ?? []).find((f) => f.mid === mid);
+	}
+
 	/** @param {MockFriend} f @returns {NestedArray} */
 	#contactFields(f) {
 		return [
 			[11, 1, f.mid],
 			[10, 2, 1766000000000],
 			[8, 10, f.official ? 8 : 0], // ContactType.PROMOTION_BOT / MID
-			[8, 11, 1], // ContactStatus.FRIEND
+			// ContactStatus.FRIEND / UNSPECIFIED for non-friend contacts
+			[8, 11, f.nonFriend ? 0 : 1],
 			[11, 22, f.displayName],
 			[11, 26, f.statusMessage],
 			[11, 27, f.displayNameOverridden],
@@ -3002,14 +3016,14 @@ export class LegyMock {
 				return { fields: [[15, 0, [11, []]]] };
 			case "getContact": {
 				const mid = args?.[2];
-				const f = S.friends.find((x) => x.mid === mid);
+				const f = this.#contactOf(mid);
 				if (!f) return { exception: [5, "mock: contact not found"] };
 				return { fields: [[12, 0, this.#contactFields(f)]] };
 			}
 			case "getContacts": {
 				const mids = args?.[2] ?? [];
 				const list = mids
-					.map((mid) => S.friends.find((x) => x.mid === mid))
+					.map((mid) => this.#contactOf(mid))
 					.filter(Boolean)
 					.map((f) => this.#contactFields(f));
 				return { fields: [[15, 0, [12, list]]] };
@@ -3018,7 +3032,7 @@ export class LegyMock {
 				const mids = arg1[1] ?? [];
 				const contacts = {};
 				for (const mid of mids) {
-					const f = S.friends.find((x) => x.mid === mid);
+					const f = this.#contactOf(mid);
 					if (f) contacts[mid] = [[12, 3, this.#contactFields(f)]];
 				}
 				return { fields: [[12, 0, [[13, 1, [11, 12, contacts]]]]] };
@@ -3563,7 +3577,7 @@ export class LegyMock {
 			case "getContactsV3": {
 				const targets = arg1[1] ?? [];
 				const responses = targets
-					.map((t) => S.friends.find((f) => f.mid === t[1]))
+					.map((t) => this.#contactOf(t[1]))
 					.filter(Boolean)
 					.map((f) => [
 						[11, 1, f.mid],
@@ -6694,6 +6708,7 @@ export class LegyMock {
 			return sendJson(200, {
 				profile: S.profile,
 				friends: S.friends,
+				contacts: S.contacts ?? [],
 				chats: S.chats,
 				squares: S.squares,
 				squareChats: S.squareChats,

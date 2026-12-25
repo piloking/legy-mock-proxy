@@ -270,6 +270,10 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   Token V3 両経路、deviceで切替）、emailログイン（loginZ/loginV2）、
   getProfile、friends/chats/履歴、sendMessage、既読、react、unsend、
   sync。E2EEメッセージ1件（chunks付き、復号はlinejs担当）を含む。
+  非友達ユーザーseed（`NON_FRIEND_MID`、v0.6.1）は `getContact` /
+  `getContacts` / `getContactsV2` / `getContactsV3` でのみ引け、
+  `getAllContactIds` / `getUserFriendIds` / チャット一覧には出ない
+  （プロフィールポップアップの非友達表示QA用。未知midは応答から欠ける）。
 - LEGY `/enc`: mock鍵ペアで復号・暗号化応答。公開鍵は
   `GET /__mock__/legy-public-key`。**無改変linejsはLINE公開鍵へ暗号化する
   ため復号できず、実サーバー同様に空404を返す**（mockクライアントは

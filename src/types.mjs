@@ -98,6 +98,9 @@
  * @property {number} [favoriteTime] pin timestamp (0/absent = not pinned)
  * @property {boolean} [official] official account: Contact.type
  *   PROMOTION_BOT (8), getContactsV3 userType BOT (2); not a friend
+ * @property {boolean} [nonFriend] unrelated user resolvable only via
+ *   getContact(s)/V2/V3: Contact.status UNSPECIFIED (0); absent from
+ *   getAllContactIds / getUserFriendIds and from chats
  */
 
 /**
@@ -390,6 +393,7 @@
  * @typedef {object} SeedState
  * @property {MockProfile} profile
  * @property {MockFriend[]} friends
+ * @property {MockFriend[]} contacts non-friend contacts (see nonFriend)
  * @property {MockChat[]} chats
  * @property {MockMessage[]} messages
  * @property {MockSquare[]} squares
