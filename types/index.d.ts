@@ -409,6 +409,12 @@ export interface MockConfig {
 		/** Capture file path (NDJSON flow log). */
 		capture?: string;
 		captureBodies?: boolean;
+		/**
+		 * Directory for per-RPC decoded thrift JSON capture files
+		 * ("YYYYMMDDTHHMMSS.mmm_<service>.<method>.json", created when
+		 * missing). Independent of `capture`/`captureBodies`.
+		 */
+		captureThriftDir?: string;
 		unmaskTokens?: boolean;
 		adminToken?: string;
 		upstreamMap?: Record<string, string>;

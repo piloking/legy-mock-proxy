@@ -13,8 +13,9 @@
 //     mock: { port, host, qrPinCode, email, password, emailPinCode,
 //             log, acceptQrCertificate, forceRefreshOnce },
 //     proxy: { preset, rules, defaultAction, host, connectPort, tlsPort,
-//              hook, allow, capture, captureBodies, unmaskTokens,
-//              adminToken, upstreamMap, upstreamInsecure, dataDir },
+//              hook, allow, capture, captureBodies, captureThriftDir,
+//              unmaskTokens, adminToken, upstreamMap, upstreamInsecure,
+//              dataDir },
 //     setup(mock) { /* may be async; runs before listen */ },
 //   }
 import { readFileSync } from "node:fs";
@@ -48,6 +49,8 @@ import { PRESETS } from "./rules.mjs";
  * @property {string[] | string} [allow]
  * @property {string} [capture]
  * @property {boolean} [captureBodies]
+ * @property {string} [captureThriftDir] per-RPC decoded thrift JSON
+ *   capture directory (created when missing)
  * @property {boolean} [unmaskTokens]
  * @property {string} [adminToken]
  * @property {Record<string, any>} [upstreamMap]
@@ -80,6 +83,7 @@ import { PRESETS } from "./rules.mjs";
  * @property {string} [tlsPort]
  * @property {string} [dataDir]
  * @property {string} [capture]
+ * @property {string} [captureThriftDir]
  * @property {string} [adminToken]
  * @property {string} [allow]
  * @property {string} [upstreamMap]
@@ -201,7 +205,7 @@ function validateConfig(config, path) {
 		if (mock[key] !== undefined && typeof mock[key] !== "boolean") fail(`mock.${key} must be a boolean`);
 	}
 	const proxy = /** @type {ProxyConfigSection} */ (isObject(config.proxy) ? config.proxy : {});
-	for (const key of ["preset", "defaultAction", "host", "capture", "adminToken", "dataDir"]) {
+	for (const key of ["preset", "defaultAction", "host", "capture", "captureThriftDir", "adminToken", "dataDir"]) {
 		if (proxy[key] !== undefined && typeof proxy[key] !== "string") fail(`proxy.${key} must be a string`);
 	}
 	for (const key of ["captureBodies", "unmaskTokens", "upstreamInsecure", "log"]) {
@@ -372,6 +376,7 @@ export function resolveSettings({ loaded, flags, env = {}, cwd = process.cwd(), 
 					? proxyCfg.allow.split(",").map((entry) => entry.trim()).filter(Boolean)
 					: proxyCfg?.allow;
 		const capture = flags.capture ?? proxyCfg?.capture;
+		const captureThriftDir = flags.captureThriftDir ?? proxyCfg?.captureThriftDir;
 		proxy = {
 			host: flags.host ?? proxyCfg?.host ?? "0.0.0.0",
 			connectPort:
@@ -393,6 +398,7 @@ export function resolveSettings({ loaded, flags, env = {}, cwd = process.cwd(), 
 			upstreamInsecure: flags.upstreamInsecure || (proxyCfg?.upstreamInsecure ?? false),
 			capturePath: capture ? resolve(cwd, capture) : undefined,
 			captureBodies: flags.captureBodies || (proxyCfg?.captureBodies ?? false),
+			captureThriftDir: captureThriftDir ? resolve(cwd, captureThriftDir) : undefined,
 			unmaskTokens: flags.unmaskTokens || (proxyCfg?.unmaskTokens ?? false),
 			adminToken: flags.adminToken ?? proxyCfg?.adminToken ?? env.LEGY_MOCK_ADMIN_TOKEN,
 			clientAllowlist: allow,

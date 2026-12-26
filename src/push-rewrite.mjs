@@ -99,8 +99,9 @@ export function hasPushHook(hook) {
 
 /**
  * Create the request/response Transform pair for one /PUSH/ flow.
- * Only call when hasPushHook(hook); with no onSync the type-3 frames
- * are not reassembled and pass through frame by frame.
+ * Call when hasPushHook(hook) or a captureSync sink is set; with
+ * neither onSync nor captureSync the type-3 frames are not
+ * reassembled and pass through frame by frame.
  * @param {object} options
  * @param {PushHook} options.hook
  * @param {string} options.host
@@ -111,10 +112,18 @@ export function hasPushHook(hook) {
  *   rewritten/dropped frames are recorded individually as
  *   method "PUSH-FRAME" (aggregate counters ride on stats)
  * @param {string[]} [options.changed] flow changed list to annotate
+ * @param {(capture: { host: string, path: string, service: string,
+ *   method: string, args: Record<string, any> | null,
+ *   result: Record<string, any>, typed: boolean,
+ *   durationMs?: number }) => void} [options.captureSync]
+ *   thrift capture sink (--capture-thrift-dir): called once per
+ *   decoded sync response with the final delivered result, also when
+ *   no onSync hook is set (the pair then only observes; frames pass
+ *   through byte-for-byte). Dropped responses are not captured.
  * @returns {{ requestTransform: Transform, responseTransform: Transform,
  *   stats: PushRewriteStats }}
  */
-export function createPushRewritePair({ hook, host, path, log = false, flowLog, changed }) {
+export function createPushRewritePair({ hook, host, path, log = false, flowLog, changed, captureSync }) {
 	/** @type {PushRewriteStats} */
 	const stats = { frames: 0, bytes: 0, rewritten: 0, dropped: 0 };
 	const shared = {
@@ -124,10 +133,11 @@ export function createPushRewritePair({ hook, host, path, log = false, flowLog, 
 		log,
 		flowLog,
 		changed,
+		captureSync,
 		stats,
-		tracker: hook.onSync ? new PushSignOnTracker() : null,
+		tracker: hook.onSync || captureSync ? new PushSignOnTracker() : null,
 		/** requestId -> observed sign-on request (for ctx.request)
-		 * @type {Map<number, { serviceType: number, thrift: Buffer }>} */
+		 * @type {Map<number, { serviceType: number, thrift: Buffer, at: number }>} */
 		requests: new Map(),
 		/** type-3 fragments withheld pending reassembly, in arrival
 		 * order, so a flush/degrade can still emit them raw.
@@ -253,7 +263,7 @@ async function processRequestFrame(shared, frame, emit) {
  * @param {(buf: Buffer) => void} emit */
 async function processResponseFrame(shared, frame, emit) {
 	shared.stats.frames++;
-	if (frame.type !== 3 || !shared.hook.onSync) {
+	if (frame.type !== 3 || !(shared.hook.onSync || shared.captureSync)) {
 		if (!(await applyPushFrameHook(shared, frame, "response", emit))) {
 			emit(frame.raw);
 		}
@@ -397,14 +407,33 @@ async function handleSyncResponse(shared, completed, emit) {
 		result,
 		raw,
 	};
+	const capture = (/** @type {any} */ finalResult) => {
+		if (!shared.captureSync) return;
+		try {
+			shared.captureSync({
+				host: shared.host,
+				path: shared.path,
+				service: typeof service === "string" ? service
+					: service == null ? "push" : `push${service}`,
+				method: METHOD_BY_SERVICE[service] ?? "sync",
+				args: ctx.request,
+				result: finalResult,
+				typed: decoded.typed,
+				durationMs: observed?.at ? Date.now() - observed.at : undefined,
+			});
+		} catch {
+			// Capture must never break the stream.
+		}
+	};
 	const before = stableStringify(result);
 	/** @type {any} */
 	let ret;
 	try {
-		ret = await shared.hook.onSync(ctx);
+		ret = shared.hook.onSync ? await shared.hook.onSync(ctx) : undefined;
 	} catch (err) {
 		console.error(`[legy-proxy] onSync hook error, passing sync response through: ${errMessage(err)}`);
 		emitRaw();
+		capture(result);
 		logLine(result, "passthrough", "hook error");
 		return;
 	}
@@ -427,6 +456,7 @@ async function handleSyncResponse(shared, completed, emit) {
 		// No change: original frames byte-for-byte (also keeps a
 		// TMoreCompact Talk response in its original encoding).
 		emitRaw();
+		capture(result);
 		logLine(result, "passthrough");
 		return;
 	}
@@ -455,10 +485,12 @@ async function handleSyncResponse(shared, completed, emit) {
 			// unless captureBodies is on.
 			responseBody: thrift.toString("base64"),
 		});
+		capture(newResult);
 		logLine(newResult, "rewritten");
 	} catch (err) {
 		console.error(`[legy-proxy] onSync rewrite failed, passing sync response through: ${errMessage(err)}`);
 		emitRaw();
+		capture(result);
 		logLine(result, "passthrough", "rewrite failed");
 	}
 }
@@ -475,7 +507,7 @@ async function handleSyncResponse(shared, completed, emit) {
  * @param {{ args: string, result: string } | undefined} schema
  * @param {any} shared
  * @returns {{ tree: any, result: Record<string, any>,
- *   raw: Record<string, any> } | null}
+ *   raw: Record<string, any>, typed: boolean } | null}
  */
 function decodeSyncResult(thrift, serviceType, schema, shared) {
 	const compact = () => decodeThriftTree(thrift);
@@ -493,10 +525,10 @@ function decodeSyncResult(thrift, serviceType, schema, shared) {
 		}
 		if (!tree || !Array.isArray(tree.fields)) continue;
 		const raw = treeToPlain(tree.fields);
-		if (!schema) return { tree, result: raw, raw };
+		if (!schema) return { tree, result: raw, raw, typed: false };
 		try {
 			const result = nestedToNamed(schema.result, treeFieldsToNestedArray(tree.fields));
-			return { tree, result, raw };
+			return { tree, result, raw, typed: true };
 		} catch (err) {
 			if (shared.log) {
 				console.error(
@@ -506,7 +538,7 @@ function decodeSyncResult(thrift, serviceType, schema, shared) {
 			fidFallback ??= { tree, raw };
 		}
 	}
-	return fidFallback ? { ...fidFallback, result: fidFallback.raw } : null;
+	return fidFallback ? { ...fidFallback, result: fidFallback.raw, typed: false } : null;
 }
 
 /** Observed sign-on request -> name-keyed args struct (fid-keyed
@@ -533,7 +565,8 @@ function decodeSyncRequest(observed, schema, shared) {
  * [u16be thriftLen][thrift]) for ctx.request; the tracker keeps its
  * own correspondence table for the response side.
  * @param {Buffer} payload
- * @returns {{ requestId: number, serviceType: number, thrift: Buffer } | null} */
+ * @returns {{ requestId: number, serviceType: number, thrift: Buffer,
+ *   at: number } | null} */
 function parseSignOnRequestPayload(payload) {
 	if (!payload || payload.length < 6) return null;
 	const thriftLen = payload.readUInt16BE(4);
@@ -542,6 +575,7 @@ function parseSignOnRequestPayload(payload) {
 		requestId: payload.readUInt16BE(0),
 		serviceType: payload[2],
 		thrift: Buffer.from(payload.subarray(6, 6 + thriftLen)),
+		at: Date.now(),
 	};
 }
 

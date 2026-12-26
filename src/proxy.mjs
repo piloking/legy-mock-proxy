@@ -18,6 +18,8 @@ import { Upstream } from "./upstream.mjs";
 import { FlowLog, maskHeaders } from "./flowlog.mjs";
 import * as thriftCodec from "./codec-thrift.mjs";
 import { createPushRewritePair, hasPushHook } from "./push-rewrite.mjs";
+import { ThriftCaptureWriter } from "./capture-thrift.mjs";
+import { SERVICE_FOR_PATH } from "./handlers.mjs";
 
 const REWRITE_LIMIT = 8 * 1024 * 1024;
 const STREAMING_PATHS = [/^\/P4/, /^\/P5/, /^\/NP4/, /^\/NP5/, /^\/SYNC4/, /^\/SYNC3/, /^\/PUSH\//];
@@ -56,6 +58,9 @@ const HOP_BY_HOP_HEADERS = new Set([
  * @property {string} [adminToken]
  * @property {string} [capturePath]
  * @property {boolean} [captureBodies]
+ * @property {string} [captureThriftDir] directory for per-RPC decoded
+ *   thrift JSON capture files (src/capture-thrift.mjs); created when
+ *   missing. Independent of capturePath/captureBodies.
  * @property {boolean} [unmaskTokens]
  * @property {string[]} [clientAllowlist] remote IPs; empty = allow all
  * @property {boolean} [log]
@@ -92,6 +97,8 @@ export class LegyProxy {
 	upstream;
 	/** @type {FlowLog} */
 	flowLog;
+	/** @type {ThriftCaptureWriter | null} */
+	thriftCapture;
 	/** @type {Map<string, number>} host -> expiry (pinning fallback) */
 	tunnelHosts;
 	/** @type {(import("node:http").Server | import("node:net").Server)[]} */
@@ -134,6 +141,12 @@ export class LegyProxy {
 			captureBodies: options.captureBodies ?? false,
 			unmask: options.unmaskTokens ?? false,
 		});
+		this.thriftCapture = options.captureThriftDir
+			? new ThriftCaptureWriter({
+				dir: options.captureThriftDir,
+				log: options.log ?? false,
+			})
+			: null;
 		this.tunnelHosts = new Map(); // host -> expiry (pinning fallback)
 		this.servers = [];
 		this.httpCore = http.createServer((req, res) => {
@@ -594,11 +607,24 @@ export class LegyProxy {
 		let rule = this.rules.decide(ctx);
 		const declaredLength = Number(req.headers["content-length"] ?? NaN);
 		const tooLargeToBuffer = !Number.isNaN(declaredLength) && declaredLength > REWRITE_LIMIT;
+		// Thrift capture needs both bodies decoded. /enc inner bodies
+		// are undecryptable and streaming paths are excluded (PUSH sync
+		// responses are captured frame-wise instead, below). Only
+		// thrift-looking requests are buffered for capture, so OBS
+		// uploads and other large non-RPC bodies keep streaming; a
+		// capture-eligible body is buffered regardless of the rewrite
+		// size limit (no capture size cap, by design).
+		const pathname = path.split("?")[0];
+		const captureEligible = Boolean(this.thriftCapture) && !streaming
+			&& pathname !== "/enc"
+			&& ((req.headers["content-type"] ?? "").includes("thrift")
+				|| pathname in SERVICE_FOR_PATH || pathname === "/RE4");
 		const needsBody =
-			!tooLargeToBuffer &&
-			(this.rules.needsThriftMethod() ||
-				rule.action === "rewrite" ||
-				Boolean(this.hook?.onRequest));
+			captureEligible ||
+			(!tooLargeToBuffer &&
+				(this.rules.needsThriftMethod() ||
+					rule.action === "rewrite" ||
+					Boolean(this.hook?.onRequest)));
 		/** @type {Buffer | null} */
 		let requestBody = null;
 		if (needsBody && !streaming) {
@@ -688,17 +714,22 @@ export class LegyProxy {
 
 		// /PUSH/ frame rewriting: only for upstream-bound flows
 		// (passthrough/rewrite; mock-bound PUSH is not rewritten) and
-		// only when the hook opts in. The pair is transport
-		// independent: downstream h1 and h2 both arrive here as
-		// req/res streams, upstream is h1 either way.
-		if (/^\/PUSH\//.test(path) && target === "upstream" && hasPushHook(this.hook)) {
+		// only when the hook opts in or thrift capture is on (capture
+		// alone observes sync responses without rewriting). The pair
+		// is transport independent: downstream h1 and h2 both arrive
+		// here as req/res streams, upstream is h1 either way.
+		if (/^\/PUSH\//.test(path) && target === "upstream"
+			&& (hasPushHook(this.hook) || this.thriftCapture)) {
 			pushRewrite = createPushRewritePair({
-				hook: this.hook,
+				hook: this.hook ?? {},
 				host,
 				path,
 				log: this.options.log ?? false,
 				flowLog: this.flowLog,
 				changed,
+				captureSync: this.thriftCapture
+					? (capture) => this.thriftCapture.writeSync(capture)
+					: undefined,
 			});
 		}
 
@@ -728,7 +759,7 @@ export class LegyProxy {
 						});
 			responseInfo = await new Promise((resolve, reject) => {
 				upstreamReq.on("response", (upstreamRes) => {
-					this.#forwardResponse(req, res, upstreamRes, rule, ctx, flow, changed, streaming, pushRewrite)
+					this.#forwardResponse(req, res, upstreamRes, rule, ctx, flow, changed, streaming, pushRewrite, captureEligible && Boolean(ctx.thriftTree))
 						.then(resolve, reject);
 				});
 				upstreamReq.on("error", (err) => {
@@ -778,6 +809,23 @@ export class LegyProxy {
 		}
 		finished = true;
 
+		// Per-RPC thrift JSON capture (final post-rewrite bodies).
+		// captureBody is an internal hand-off from #forwardResponse;
+		// it must not leak into the flow log / NDJSON capture.
+		const captureBody = responseInfo.captureBody;
+		delete responseInfo.captureBody;
+		if (captureEligible && ctx.thriftTree && outBody) {
+			this.thriftCapture.writeRpc({
+				host,
+				path,
+				requestBody: outBody,
+				responseBody: captureBody,
+				status: responseInfo.status,
+				durationMs: Date.now() - started,
+				error: responseInfo.error,
+			});
+		}
+
 		this.flowLog.record({
 			...flow,
 			...responseInfo,
@@ -792,7 +840,7 @@ export class LegyProxy {
 		}
 	}
 
-	async #forwardResponse(req, res, upstreamRes, rule, ctx, flow, changed, streaming = false, pushRewrite = null) {
+	async #forwardResponse(req, res, upstreamRes, rule, ctx, flow, changed, streaming = false, pushRewrite = null, captureResponse = false) {
 		const needsRewrite =
 			(rule.action === "rewrite" && rule.rewrite?.response?.length) ||
 			Boolean(this.hook?.onResponse);
@@ -828,12 +876,21 @@ export class LegyProxy {
 					pushStats: { ...pushRewrite.stats },
 				};
 			}
-			upstreamRes.on("data", (c) => (bytes += c.length));
+			// Thrift capture tees the body while it streams through
+			// (delivery timing unchanged; the whole body is held in
+			// memory for the JSON file, with no size cap by design).
+			/** @type {Buffer[] | null} */
+			const captureChunks = captureResponse ? [] : null;
+			upstreamRes.on("data", (c) => {
+				bytes += c.length;
+				captureChunks?.push(c);
+			});
 			await pipe(upstreamRes, res);
 			return {
 				status: upstreamRes.statusCode,
 				responseHeaders: streamHeaders,
 				responseBytes: bytes,
+				...(captureChunks ? { captureBody: Buffer.concat(captureChunks) } : {}),
 			};
 		}
 
@@ -848,12 +905,18 @@ export class LegyProxy {
 				writeHeadChecked(res, upstreamRes.statusCode, overHeaders, upstreamRes);
 				for (const c of chunks) res.write(c);
 				res.write(chunk);
+				/** @type {Buffer[] | null} */
+				const captureChunks = captureResponse ? [...chunks, chunk] : null;
+				if (captureChunks) {
+					upstreamRes.on("data", (c) => captureChunks.push(c));
+				}
 				await pipe(upstreamRes, res);
 				return {
 					status: upstreamRes.statusCode,
 					responseHeaders: overHeaders,
 					responseBytes: total,
 					note: "response rewrite skipped: over size limit",
+					...(captureChunks ? { captureBody: Buffer.concat(captureChunks) } : {}),
 				};
 			}
 			chunks.push(chunk);
@@ -893,6 +956,7 @@ export class LegyProxy {
 			responseHeaders: headers,
 			responseBytes: body.length,
 			responseBody: body.toString("base64"),
+			...(captureResponse ? { captureBody: body } : {}),
 		};
 	}
 

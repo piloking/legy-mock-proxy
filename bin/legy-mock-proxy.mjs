@@ -9,6 +9,7 @@
 //                   [--data-dir ~/.legy-mock-proxy] [--log]
 //                   [--accept-qr-certificate] [--force-refresh-once]
 //                   [--upstream-insecure] [--capture flows.ndjson]
+//                   [--capture-thrift-dir rpc-capture/]
 //                   [--upstream-map host=http://127.0.0.1:PORT,...]
 //                     (point upstream at a local mock for self-contained
 //                      passthrough/rewrite checks; config may also carry
@@ -47,6 +48,7 @@ const VALUE_FLAGS = new Map([
 	["--tls-port", "tlsPort"],
 	["--data-dir", "dataDir"],
 	["--capture", "capture"],
+	["--capture-thrift-dir", "captureThriftDir"],
 	["--admin-token", "adminToken"],
 	["--allow", "allow"],
 	["--upstream-map", "upstreamMap"],
@@ -135,6 +137,7 @@ async function main() {
 			tlsPort: values.tlsPort,
 			dataDir: values.dataDir,
 			capture: values.capture,
+			captureThriftDir: values.captureThriftDir,
 			adminToken: values.adminToken,
 			allow: values.allow,
 			upstreamMap: values.upstreamMap,
@@ -198,6 +201,7 @@ async function main() {
 			upstreamMap: settings.proxy.upstreamMap,
 			capturePath: settings.proxy.capturePath,
 			captureBodies: settings.proxy.captureBodies,
+			captureThriftDir: settings.proxy.captureThriftDir,
 			unmaskTokens: settings.proxy.unmaskTokens,
 			adminToken: settings.proxy.adminToken,
 			clientAllowlist: settings.proxy.clientAllowlist,
@@ -211,6 +215,9 @@ async function main() {
 		console.log(`  preset: ${settings.proxy.presetLabel}`);
 		console.log(`  CA: ${join(settings.proxy.dataDir, "ca-cert.pem")} (android: ${proxy.ca.subjectHashOld()}.0)`);
 		console.log(`  proxy admin (loopback): http://127.0.0.1:${proxy.connectPort}/__proxy__/health`);
+		if (settings.proxy.captureThriftDir) {
+			console.log(`  thrift capture dir: ${settings.proxy.captureThriftDir}`);
+		}
 	}
 
 	let shuttingDown = false;

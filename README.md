@@ -48,6 +48,7 @@ node bin/legy-mock-proxy.mjs start --preset observe --log
 | `--allow 192.168.1.10,...` | クライアントIP allowlist |
 | `--capture flows.ndjson` | flowキャプチャ（NDJSON、tokenはマスク） |
 | `--capture-bodies` | キャプチャにbodyも含める（リプレイ用） |
+| `--capture-thrift-dir rpc-capture/` | thrift RPCをデコード済みJSONで1呼び出し1ファイル保存（下記） |
 | `--unmask-tokens` | token類をマスクしない（明示時のみ） |
 | `--admin-token TOKEN` | admin APIトークン（`x-admin-token` ヘッダ） |
 | `--upstream-insecure` | 上流TLS証明書を検証しない（明示時のみ） |
@@ -208,6 +209,39 @@ await mock.listen(8917, "127.0.0.1");
 
 実アプリの `/enc` は AES鍵が LINE 公開鍵で RSA-OAEP wrap されており
 秘密鍵が無いため内側は復号不可。HTTP層の素通しのみ。
+
+
+### thrift RPCキャプチャ（`--capture-thrift-dir`）
+
+`--capture-thrift-dir <dir>`（config.js では `proxy.captureThriftDir`）
+で、thrift RPC 1呼び出しごとにデコード済みJSONを1ファイル保存する。
+フォルダが無ければ作成する。`--capture` / `--capture-bodies`
+（NDJSON flowログ、bodyはbase64）とは独立で併用できる。
+
+- ファイル名: `YYYYMMDDTHHMMSS.mmm_<service>.<method>.json`
+  （ローカル時刻。例 `20261227T011424.118_talk.getProfile.json`）。
+  同一ミリ秒で衝突したら `_2`, `_3`, ... の連番サフィックス。
+  service はpath対応表（`/S4` talk、`/SQ1` square、`/RE4` relation
+  等。未知pathは先頭セグメント由来の名前）。
+- 内容: `{ at, host, path, service, method, status, durationMs,
+  typed, args, result }`。宣言例外/app例外は `result` の代わりに
+  `exception`。応答がthriftでない（上流エラー等）場合は
+  `result: null` + `error`。args/result は typed変換（名前キー、
+  enumは名前文字列）済みで、schemaが無い・変換に失敗したRPCは
+  fidキー形式で `typed: false` が付く。binary fieldは
+  `{ "$binary": "<base64>" }`、安全整数に収まらないi64は10進文字列。
+  token類ヘッダは含めない（ヘッダ自体を保存しない）。
+- 対象は passthrough / rewrite / mock いずれのthrift RPCも
+  （保存内容は書き換え後の最終形）。`/enc` の内側は復号できない
+  ため対象外。streaming経路（long-poll等）も対象外だが、
+  `/PUSH/` のsync応答は `talk.sync` / `square.fetchMyEvents` として
+  保存される（hook未設定でも変換器が観測専用で有効化され、
+  フレームは無加工で流れる。`status: null`、argsは観測できた
+  sign-on要求、dropされた応答は保存しない）。
+- サイズ上限は無い。大きなresultもそのまま書く（応答は配信と並行に
+  メモリへ保持される）ため、長時間の観測ではフォルダが急速に
+  育ち得る。保存失敗（書き込みエラー等）でproxyは落ちない
+  （fail-open。初回失敗はstderrへ、以降は `--log` 時のみ）。
 
 ### HTTP/2（下流終端、第1段階）
 
