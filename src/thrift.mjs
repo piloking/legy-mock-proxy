@@ -202,14 +202,19 @@ function coerceKey(keyType, k) {
 	return k;
 }
 
-/** @param {Writer} w @param {NestedArray} [fields] */
+/**
+ * Empty structs are written as-is (header + STOP): union slots like
+ * friendDetail.notFriend and empty success structs are present-but-
+ * empty on the real wire, and dropping them loses the slot. Omit a
+ * field with an undefined/null value instead.
+ * @param {Writer} w @param {NestedArray} [fields]
+ */
 function writeCompactStruct(w, fields) {
 	let lastFid = 0;
 	for (const field of fields ?? []) {
 		if (!field) continue;
 		const [type, fid, value] = field;
 		if (value === undefined || value === null) continue;
-		if (type === TType.STRUCT && Array.isArray(value) && value.length === 0) continue;
 		if ((type === TType.LIST || type === TType.SET) && (!value || value[1] === undefined)) continue;
 		if (type === TType.MAP && (!value || value[2] === undefined)) continue;
 		const ctype = type === TType.BOOL ? (value ? 1 : 2) : COMPACT_OF[type];
@@ -380,7 +385,6 @@ function writeBinaryStruct(w, fields) {
 		if (!field) continue;
 		const [type, fid, value] = field;
 		if (value === undefined || value === null) continue;
-		if (type === TType.STRUCT && Array.isArray(value) && value.length === 0) continue;
 		if ((type === TType.LIST || type === TType.SET) && (!value || value[1] === undefined)) continue;
 		if (type === TType.MAP && (!value || value[2] === undefined)) continue;
 		w.byte(type);

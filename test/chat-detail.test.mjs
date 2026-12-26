@@ -264,9 +264,9 @@ test("updateChat pin/unpin: favoriteTimestamp 1|0 -> real time / 0 + 121 ops", a
 
 	// Pin: the client sends 1, the mock stamps the actual time.
 	const result = await pin(1);
-	// success is an empty struct; the mock encoder omits empty
-	// structs (same as markAsRead), so linejs reads undefined.
-	assert.equal(result, undefined);
+	// success is an empty struct, present on the wire as such
+	// (same as markAsRead), so linejs reads {}.
+	assert.deepEqual(result, {});
 	const pinned = await favoriteOf();
 	assert.ok(pinned > 1_000_000_000_000, `real epoch ms, got ${pinned}`);
 	assert.ok(pinned <= Date.now());

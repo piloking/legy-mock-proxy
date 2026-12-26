@@ -394,6 +394,9 @@
  * @property {MockProfile} profile
  * @property {MockFriend[]} friends
  * @property {MockFriend[]} contacts non-friend contacts (see nonFriend)
+ * @property {Record<string, string>} userTickets issued user
+ *   tickets: ticket id -> mid findContactBySearchIdOrTicketV3
+ *   resolves it to (seed USER_TICKET + generateUserTicket issues)
  * @property {MockChat[]} chats
  * @property {MockMessage[]} messages
  * @property {MockSquare[]} squares

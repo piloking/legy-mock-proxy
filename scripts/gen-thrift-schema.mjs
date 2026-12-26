@@ -60,6 +60,11 @@ const OVERRIDES = {
 	"talk.getContactsV3": "getContactsV3",
 	// linejs sends a hand-built NestedArray; schema exists.
 	"liff.issueLiffView": "issueLiffView",
+	// Same: Relation addFriendByMid is hand-built in linejs, so the
+	// wiring extraction misses it; schema exists. (Its sibling
+	// findContactBySearchIdOrTicketV3 has no *_args in
+	// linejs-types at all and stays in fid form.)
+	"re4.addFriendByMid": "addFriendByMid",
 };
 
 const warnings = [];

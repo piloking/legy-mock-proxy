@@ -241,6 +241,8 @@ import type {
 	acquirePaidCallRoute_result,
 	activateSubscription_args,
 	activateSubscription_result,
+	addFriendByMid_args,
+	addFriendByMid_result,
 	addItemToCollection_args,
 	addItemToCollection_result,
 	addThemeToSubscriptionSlot_args,
@@ -1102,6 +1104,7 @@ export interface RpcTypeMap {
 	"pfs4.getUsersMappedByProfile": [getUsersMappedByProfile_args, getUsersMappedByProfile_result];
 	"pfs4.mapProfileToUsers": [mapProfileToUsers_args, mapProfileToUsers_result];
 	"pfs4.updateProfileAttributes": [updateProfileAttributes_args, updateProfileAttributes_result];
+	"re4.addFriendByMid": [addFriendByMid_args, addFriendByMid_result];
 	"re4.getContactCalendarEvents": [getContactCalendarEvents_args, getContactCalendarEvents_result];
 	"re4.getContactsV3": [getContactsV3_args, getContactsV3_result];
 	"re4.getFriendDetails": [getFriendDetails_args, getFriendDetails_result];

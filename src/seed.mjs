@@ -50,6 +50,22 @@ export const NON_FRIEND_CONTACTS = [
 		nonFriend: true,
 	},
 ];
+// User ticket seed: findContactBySearchIdOrTicketV3 (ticket branch)
+// resolves it to NON_FRIEND_MID, and generateUserTicket-issued
+// tickets resolve the same way, so generate -> resolve -> addFriend
+// runs one round against the mock (a real own ticket would resolve
+// to self; pointing it at the non-friend is the mock convenience
+// that makes the add flow completable). Issued tickets stay valid
+// alongside this seed one -- whether reissue invalidates the old
+// ticket on the real server is unverified.
+export const USER_TICKET = "mock-user-ticket-1";
+// Placeholder in seed RICH image URLs (DOWNLOAD_URL / MARKUP_JSON
+// imageUrl): the server substitutes its own baseUrl when encoding
+// messages, so the URLs land on the mock's /mock/* PNG route and
+// are actually fetchable. The substituted URL is http://127.0.0.1
+// (plain-HTTP mock), which conflicts with an https-only image
+// policy on the client side -- see README.
+export const MOCK_BASE_URL_PLACEHOLDER = "__MOCK_BASE_URL__";
 export const GROUP_MID = mid("c", 100);
 export const GROUP_NAME = "モック開発グループ";
 // Group invitation ticket (GroupExtra.invitationTicket, fid 3): the
@@ -146,6 +162,30 @@ export function seedMessages() {
 	const history = Array.from({ length: 120 }, (_, i) =>
 		msg(i % 2 ? SELF_MID : hana, i % 2 ? hana : SELF_MID, 0, `履歴メッセージ ${i + 1}`),
 	);
+	// RICH (contentType 17) MARKUP_JSON: one full-canvas image plus
+	// touch listeners. Image URLs carry MOCK_BASE_URL_PLACEHOLDER;
+	// the server substitutes its baseUrl (http) at encode time.
+	const richImageBase = `${MOCK_BASE_URL_PLACEHOLDER}/mock/rich`;
+	const richMarkup = (actions, listeners) => JSON.stringify({
+		canvas: { width: 1040, height: 1040, initialScene: "scene1" },
+		images: {
+			image1: { x: 0, y: 0, w: 1040, h: 1040, imageUrl: `${richImageBase}/basic.png` },
+		},
+		actions,
+		scenes: {
+			scene1: {
+				draws: [{ image: "image1", x: 0, y: 0, w: 1040, h: 1040 }],
+				listeners,
+			},
+		},
+	});
+	const richMeta = (altText, markup) => ({
+		ALT_TEXT: altText,
+		DOWNLOAD_URL: richImageBase,
+		MARKUP_JSON: markup,
+		SPEC_REV: "1",
+	});
+	const touch = (action, value) => ({ type: "touch", action, params: { value } });
 	const flexBubble = (title, body, uri) => JSON.stringify({
 		type: "bubble",
 		body: { type: "box", layout: "vertical", contents: [
@@ -221,6 +261,65 @@ export function seedMessages() {
 					{ S: 5, E: 12, productId: "mock-emoji-1", sticonId: "1", version: 1, resourceType: "STATIC" },
 				] } }),
 			},
+		}),
+		// CONTACT (13) / RICH (17) display QA, mid-group so the
+		// group's last message and unread state stay unchanged
+		// (senders are read-by-self friends, not 田中 翔).
+		msg(hana, GROUP_MID, 2, undefined, {
+			contentType: 13, // CONTACT, friend form
+			contentMetadata: { mid: ken, displayName: FRIENDS[1].displayName },
+		}),
+		msg(ken, GROUP_MID, 2, undefined, {
+			contentType: 13, // CONTACT, non-friend form (resolves via getContactsV3)
+			contentMetadata: { mid: NON_FRIEND_MID, displayName: NON_FRIEND_NAME },
+		}),
+		msg(aoi, GROUP_MID, 2, undefined, {
+			contentType: 13, // CONTACT, vCard form (no mid)
+			contentMetadata: {
+				displayName: "電話帳 太郎（モック）",
+				vCard: "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:電話帳 太郎（モック）\r\nTEL;TYPE=CELL:+81-90-0000-0000\r\nEND:VCARD",
+			},
+		}),
+		msg(hana, GROUP_MID, 2, undefined, {
+			contentType: 17, // RICH basic: canvas + draw + web listener
+			contentMetadata: richMeta(
+				"モックRICHのお知らせ",
+				richMarkup(
+					{ action1: { type: "web", params: { linkUri: "https://example.com/" } } },
+					[touch("action1", [0, 0, 1040, 1040])],
+				),
+			),
+		}),
+		msg(ken, GROUP_MID, 2, undefined, {
+			contentType: 17, // RICH malicious example: javascript: linkUri must not run
+			contentMetadata: richMeta(
+				"悪意あるRICH（モック）",
+				richMarkup(
+					{ action1: { type: "web", params: { linkUri: "javascript:window.__richXss=1" } } },
+					[touch("action1", [0, 0, 1040, 1040])],
+				),
+			),
+		}),
+		msg(aoi, GROUP_MID, 2, undefined, {
+			contentType: 17, // RICH sendMessage + postback actions (left half / right half)
+			contentMetadata: richMeta(
+				"送信系アクションRICH（モック）",
+				richMarkup(
+					{
+						action1: { type: "sendMessage", params: { text: "RICHから送信（モック）" } },
+						action2: { type: "postback", params: { linkUri: "https://example.com/postback" } },
+					},
+					[touch("action1", [0, 0, 520, 1040]), touch("action2", [520, 0, 1040, 1040])],
+				),
+			),
+		}),
+		msg(hana, GROUP_MID, 2, undefined, {
+			contentType: 17, // RICH with broken MARKUP_JSON (fallback display)
+			contentMetadata: richMeta("壊れたRICH（モック）", "{broken markup json"),
+		}),
+		msg(ken, GROUP_MID, 2, undefined, {
+			contentType: 17, // RICH ALT_TEXT only (no DOWNLOAD_URL / MARKUP_JSON)
+			contentMetadata: { ALT_TEXT: "ALT_TEXTのみRICH（モック）" },
 		}),
 		msg(aoi, GROUP_MID, 2, undefined, {
 			contentType: 22, // FLEX
@@ -788,11 +887,18 @@ export function seedState() {
 			email: "mock@example.invalid",
 			phone: "+81-90-0000-0000",
 		},
-		friends: FRIENDS,
+		// Copies: addFriendByMid moves a contact into friends, and
+		// that mutation must not leak into the seed template (a
+		// reset has to bring the non-friend back).
+		friends: FRIENDS.map((f) => ({ ...f })),
 		// Non-friend contacts (getContacts系でのみ引ける。友達一覧・
 		// チャットには出ない). Copies so per-instance mutation of a
 		// contact never leaks into the seed template.
 		contacts: NON_FRIEND_CONTACTS.map((c) => ({ ...c })),
+		// Issued user tickets: ticket id -> mid it resolves to.
+		// generateUserTicket adds entries (all resolving to
+		// NON_FRIEND_MID, see USER_TICKET).
+		userTickets: { [USER_TICKET]: NON_FRIEND_MID },
 		chats,
 		messages,
 	};
