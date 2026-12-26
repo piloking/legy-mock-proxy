@@ -2,7 +2,8 @@
 
 legy-mock-proxy v0.7.0（`d65b641`）の次段階。MITM proxy の下流（実アプリ側）
 と上流（実legy側）で HTTP/2 を終端・中継できるようにする設計。
-関連: `PUSH-REWRITE-DESIGN.md`（/PUSH/ sync書き換え、実装中断中）。
+関連: `PUSH-REWRITE-DESIGN.md`（/PUSH/ sync書き換え、v0.9.0で実装。
+上流h2化＝本書第2段階より先行し、上流h1の120秒idle切断は未解消）。
 
 **状態（2026-12-27）: 第1段階（下流h2終端・上流h1翻訳）は v0.8.0 で
 実装済み。** 第2段階（`/PUSH/` + streaming経路の上流h2化）は未実装。
@@ -262,6 +263,10 @@ Node公式ドキュメント v22.14.0 で確認、一部 Node v24.22.1 で実測
   本設計では bufferable 判定の streaming 除外（全バッファ事故防止）
   だけ先に入れる。**第1段階で実装済み**: streaming経路は
   `onResponse` があっても全バッファせず逐次中継する。
+  （その後 v0.9.0 で PUSH-REWRITE を実装し、`/PUSH/` のみ
+  `onSync` / `onPushFrame` hook のフレーム変換器経由で書き換え可能に
+  なった。`onRequest` / `onResponse` / rewrite rule が streaming
+  経路に効かない点は変わらない。）
 - flowLog/capture に `httpVersion` を追加記録する
   （**第1段階で下流分を実装済み**。上流分は第2段階）。
   既存 NDJSON 消費者には後方互換。
@@ -387,6 +392,9 @@ Node公式ドキュメント v22.14.0 で確認、一部 Node v24.22.1 で実測
 - 推奨順序: **HTTP/2 第1段階（済）→ 上流h2（PUSH経路）→
   PUSH-REWRITE**。PUSH-REWRITE のフレームパーサ/TMC デコーダ単体は
   先行着手可。
+  （実際は PUSH-REWRITE を v0.9.0 で先行実装した。フレーム変換器は
+  transport 非依存のため上流h2化後もそのまま効くが、上流h1の
+  120秒idle切断は未解消で、長寿命PUSH接続の本番検証は上流h2化後。）
 
 ## 7. 未確定点（選択肢+推奨）
 

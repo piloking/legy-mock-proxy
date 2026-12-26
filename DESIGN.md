@@ -118,6 +118,9 @@ allowlist 外は即 tunnel にする。
   - push / long-poll（`/P4`, `/SYNC4`, `/PUSH/1/subs` 等、上流は
     最大140秒級の待ち）。proxy の idle timeout はそれより長く取る。
     rewrite する場合は thrift フレーム単位、無理なら passthrough。
+    `/PUSH/` は v0.9.0 でフレーム単位書き換えを実装済み
+    （`PUSH-REWRITE-DESIGN.md`、hook `onSync` / `onPushFrame`。
+    passthrough flow のみ、mock寄せは対象外）。
   - OBS の大容量 upload/download（公式は最大1GB級）。
     rewrite 対象はサイズ上限（既定 8 MiB）以下のみバッファし、
     超えたら自動で passthrough に落としてログに残す。

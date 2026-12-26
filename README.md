@@ -4,7 +4,8 @@ LINE legy サーバーのモック + MITM proxy。フロー単位（host / path 
 thrift method）で **通過 (passthrough) / 書き換え (rewrite) / 全mock (mock)**
 を混在でき、補助として **tunnel**（TLS終端せず盲目転送）を持つ。
 設計は [DESIGN.md](DESIGN.md)、HTTP/2対応は
-[HTTP2-DESIGN.md](HTTP2-DESIGN.md)（v0.8.0で第1段階＝下流h2終端を実装）。
+[HTTP2-DESIGN.md](HTTP2-DESIGN.md)（v0.8.0で第1段階＝下流h2終端を実装）、
+`/PUSH/` sync書き換えは `PUSH-REWRITE-DESIGN.md`（v0.9.0で実装）。
 
 対象は2種:
 
@@ -40,7 +41,7 @@ node bin/legy-mock-proxy.mjs start --preset observe --log
 | `--preset all-mock\|observe\|hybrid` | プリセット（既定 observe） |
 | `--config config.js` | config.js（下記）。`.json` は従来のルール設定ファイル |
 | `--no-proxy` | proxyを起動しない（configにproxy節があっても抑止） |
-| `--hook hook.mjs` | JS hook（`onRequest(ctx)` / `onResponse(ctx)` を export） |
+| `--hook hook.mjs` | JS hook（`onRequest(ctx)` / `onResponse(ctx)` / `onSync(ctx)` / `onPushFrame(ctx)` を export。後二者は `/PUSH/` sync書き換え、下記） |
 | `--host 0.0.0.0` | bind先（既定 0.0.0.0。LAN公開になるので注意） |
 | `--port / --connect-port / --tls-port` | 8917 / 8918 / 8943 |
 | `--data-dir ~/.legy-mock-proxy` | CA保存先（秘密鍵0600、git管理外） |
@@ -51,7 +52,7 @@ node bin/legy-mock-proxy.mjs start --preset observe --log
 | `--admin-token TOKEN` | admin APIトークン（`x-admin-token` ヘッダ） |
 | `--upstream-insecure` | 上流TLS証明書を検証しない（明示時のみ） |
 | `--upstream-map host=http://127.0.0.1:PORT,...` | 上流をローカルmock等へ差し替え（自己完結の通過/書き換え確認用。config JSONの `upstreamMap` でも可） |
-| `--log` | flowをstdoutへ（streaming経路は開始時にも `(streaming)` 付きで1行、完了時に通常形式で1行） |
+| `--log` | flowをstdoutへ（streaming経路は開始時にも `(streaming)` 付きで1行、完了時に通常形式で1行。`/PUSH/` 書き換え有効時は sync応答ごとに即時1行も出す） |
 
 ## config.js とライブラリAPI（mock.on）
 
@@ -187,8 +188,11 @@ await mock.listen(8917, "127.0.0.1");
 - rewrite 対象は 8 MiB 以下のみバッファ。超えたら passthrough に落ちて
   flowログに残る。push/long-poll（`/P4` `/SYNC4` `/PUSH/`）と OBS
   大容量はストリーミング転送（`onResponse` hookやrewrite ruleが
-  あっても全バッファしない。その代わりstreaming経路にhook/rewriteは
-  効かない）。
+  あっても全バッファしない。その代わりstreaming経路に
+  `onRequest` / `onResponse` hookやrewrite ruleは効かない。
+  例外は `/PUSH/` 専用の `onSync` / `onPushFrame` hook で、
+  フレーム単位の変換器経由で書き換えられる。下記
+  「/PUSH/ sync書き換え」節）。
 
 ### 見える範囲（正直な線引き）
 
@@ -199,6 +203,7 @@ await mock.listen(8917, "127.0.0.1");
 | `/enc`（LEGY暗号化）実アプリ分 | ○（body不透明） | × |
 | `/enc` mockクライアント分（mock鍵ペア） | ○ | ○ |
 | E2EE chunk | ○（不透明） | × |
+| `/PUSH/` sync（Talk Operation / Squareイベント） | ○ | ○（`onSync` / `onPushFrame` hookのみ。E2EE本文は不透明） |
 | OBS binary | ○ | △（ヘッダ/メタデータのみ） |
 
 実アプリの `/enc` は AES鍵が LINE 公開鍵で RSA-OAEP wrap されており
@@ -235,6 +240,142 @@ h1上流のままにする想定）。flowログには下流の `httpVersion`
   受理するか（証明書pinningの有無を含む）は実機確認待ち。
   QUIC / HTTP/3 は範囲外で、UDP 443 DROPによるTCP/TLS fallback前提を
   維持する。
+
+### /PUSH/ sync書き換え（hook `onSync` / `onPushFrame`、v0.9.0）
+
+設計は `PUSH-REWRITE-DESIGN.md`。passthrough の `/PUSH/` ストリームを
+フレーム単位で書き換えられる。Talk のイベントは type 4 push では来ず、
+sign-on request（sync）の応答フレーム（type 3）で Operation 列として
+届く。Square は `fetchMyEvents` の応答フレーム（type 3）と type 4 の
+wakeup 通知（subscriptionId のみで、イベント本体は `/SQ1`
+`fetchMyEvents` 再取得）で届く。
+
+- **有効化条件**: hook に `onSync` / `onPushFrame` のどちらかがある
+  場合のみフレーム変換器が挟まる。無ければ従来どおり pipe 素通し
+  （遅延・互換性に影響なし）。preset とは独立で、**passthrough flow
+  に対して効く**。all-mock 等で mock backend に寄る `/PUSH/` は
+  対象外（mock backend 側の `/PUSH` 自体が未実装で、配送は
+  `/SYNC4` / `fetchMyEvents` ポーリング）。
+- 入口は config.js の `proxy.hook` か `--hook hook.mjs` の export
+  （`onRequest` / `onResponse` と同居可）。型は `types/index.d.ts` の
+  `ProxyHook` / `PushSyncContext` / `PushFrameContext`。
+- `onRequest` / `onResponse` や rewrite ルールがあっても streaming
+  path（`/PUSH/` `/SYNC4` `/P4`）を全バッファすることはなく、
+  streaming 応答の書き換えはこの変換器経由のみ。宣言的 rewrite
+  ルール（thriftSet 等）の list 要素指定は未対応で、書き換えは
+  hook で書く。
+
+```js
+// config.js（--hook なら onSync / onPushFrame を export する形）
+import { defineConfig } from "legy-mock-proxy";
+
+export default defineConfig({
+  proxy: {
+    preset: "observe", // passthrough flow が対象
+    hook: {
+      async onSync(ctx) {
+        if (ctx.service !== "talk") return; // Square は別形（下記）
+        const resp = ctx.result.success?.operationResponse;
+        if (!resp?.operations) return;
+        // 応答ごと破棄: この sync 応答フレームをクライアントへ渡さない
+        if (resp.operations.some((op) => op.message?.text === "drop-all")) {
+          return null;
+        }
+        // 書き換え: in-place 変更がそのまま反映される
+        for (const op of resp.operations) {
+          if (op.message?.text) {
+            op.message.text = op.message.text.replaceAll("foo", "bar");
+          }
+        }
+        // drop: 配列から除去
+        resp.operations = resp.operations.filter(
+          (op) => op.message?.text !== "drop-me",
+        );
+        // 注入: 配列へ追加（既存 op の複製が無難。revision の整合は
+        // 利用者責任で、message id 等も含め実物に合わせて調整する）
+        // if (resp.operations[0]) {
+        //   const base = resp.operations[0];
+        //   resp.operations.push({
+        //     ...base,
+        //     message: { ...base.message, text: "injected" },
+        //   });
+        // }
+      },
+      async onPushFrame(ctx) {
+        // type 4 の Square wakeup を破棄すると再取得が止まる
+        if (ctx.frameType === 4 && ctx.serviceType === 3) return null;
+      },
+    },
+  },
+});
+```
+
+`onSync(ctx)` の ctx（type 3 sign-on 応答を再構成・decode したもの）:
+
+| フィールド | 内容 |
+| --- | --- |
+| `host` / `path` | 接続先 host と `/PUSH/...` path |
+| `service` | `"talk"`（serviceType 5 / 8）/ `"square"`（serviceType 3） |
+| `serviceType` | sign-on request から観測した service 番号 |
+| `requestId` | sign-on の requestId（接続内単調増加） |
+| `request` | 観測できた場合の sign-on request 名前キー struct（Talk なら `lastRevision` / `count` 等）。観測できなければ `undefined` |
+| `result` | 名前キー（typed）result。Talk は `sync_result`（`result.success.operationResponse.operations` / `fullSyncResponse` / `partialFullSyncResponse`）、Square は `SquareService_fetchMyEvents_result`（events の drop/注入・`syncToken` 改変も同じ形） |
+| `raw` | 変換前の field id キー result |
+
+`onPushFrame(ctx)` の ctx は生フレームで
+`{ host, path, frameType, serviceType?, pushId?, payload: Buffer }`
+（type 4 の `serviceType` / `pushId` は payload 先頭から読めた場合）。
+
+戻り値規約（どちらも async 可、in-place 変更可）:
+
+| 戻り値 | `onSync` | `onPushFrame` |
+| --- | --- | --- |
+| `undefined` | そのまま送出（`ctx.result` の in-place 変更は反映） | そのまま送出（`payload` の in-place 変更は反映） |
+| オブジェクト / `Buffer`・`Uint8Array` | result 差し替えとして送出 | payload 差し替えとして送出 |
+| `null` | この sync 応答を破棄（送らない） | このフレームを破棄（送らない） |
+
+- `ctx.result` の変換規則は mock.on と同じ: ネスト・list 要素も
+  再帰変換、enum は名前文字列（未知値は数値のまま）、binary は
+  Buffer、i64 は number|bigint。スキーマに無い field id は数字キー
+  併記で保持され、残せばそのまま wire へ戻る。E2EE chunks を含む
+  message は本文が暗号文のため、書き換え可能なのはメタデータ
+  部分のみ（chunks 自体は無加工で保持）。
+- **revision の整合は利用者責任**。op を落とす/差し込むと
+  クライアントの次回 sign-on の `lastRevision`（Square は
+  `syncToken`）がその値で進み、**偽 revision の注入は実イベントの
+  取りこぼしや gap 誤検出に直結する**。注入 op の revision を
+  既存最大値に合わせる等のヘルパーは置いていない。
+- Talk 応答は TMoreCompact（Huffman 圧縮系）の場合がある。
+  decode して**書き換えた応答は TCompact で再送出**する（フレームは
+  payload 上限に合わせて再分割し、元の分割位置とは一致しない。
+  クライアントは連結するだけなので分割位置は任意）。**無変更の
+  応答は元のバイト列のまま**流れるため、無損失性が保たれる。
+  Square 応答は TCompact 前提。
+- **fail-open**: フレーム/thrift の decode 失敗（TMoreCompact でも
+  TCompact でも読めない応答は hook を呼ばず元バイト列のまま）、
+  hook の例外、再構成後 thrift が 8 MiB（REWRITE_LIMIT）超の
+  場合は、その応答/フレームを無加工で流してログに残す（切断
+  しない）。フレーム境界が壊れて再同期できない接続は、以降
+  生 pipe に降格して素通しを続ける。ping/ack 等の制御フレームと
+  未知 type は無加工で即流し、**フレーム順序は保持**される
+  （type 3 処理中の ping も追い越さない）。
+- ログ: `--log` は PUSH 接続開始時に1行、以降 **sync 応答ごとに
+  即時1行**（service、operations 件数、revision 範囲、書き換え
+  有無）を出す。flowLog は接続単位に集約（frames/bytes/rewritten
+  等のカウンタ）し、**書き換えが発生したフレームのみ個別記録**
+  する（admin `/__proxy__/flows` の保持上限をフレームで埋めない
+  ため）。capture は書き換え後を正とし、changed に変更種別を記録。
+- **未検証**（実機/実アカウント確認待ち）:
+  - TCompact で再送出した Talk 応答を実アプリが受理するか
+    （linejs は TMoreCompact 失敗時に TCompact へフォールバック
+    するので読める想定）。
+  - 実 TMoreCompact 応答の実物での decode（テストベクタは
+    linejs 側の形式から生成した自己完結検証のみ）。
+  - 上流 h1 の 120秒 idle 切断は**未解消**。実測（2026-12-27）で
+    17件が 120〜121秒で切断、236秒維持されたものが1件あった
+    （上記「HTTP/2」節）。上流 h2 化は第2段階で、それまでは
+    長寿命 PUSH 接続が約120秒周期で切断・再接続を繰り返し得る
+    （切断中の欠落は再接続後の sync で補完される前提）。
 
 ## admin API（proxy、loopbackのみ）
 
@@ -664,7 +805,12 @@ thrift passthrough（flow `httpVersion="2.0"`）・rewrite・mock振り分け・
 `/PUSH/` 全二重のh1上流中継・h1回帰（`httpVersion="1.1"`）・
 ヘッダ正規化（connection系除去、`:authority` host導出）・cancel伝播・
 `onResponse` 設定時もstreaming応答が逐次届くこと・`--log` の
-streaming開始行を検証する。linejs結合テスト（QR/emailログイン、profile〜送信〜
+streaming開始行を検証する。`/PUSH/` sync書き換えは上流役に素の
+httpサーバを置き、フレームの分割・結合、type 3 再構成・再分割、
+`onSync` での書き換え/drop/注入/応答破棄、type 4 wakeup 破棄、
+ping 素通し・順序保持、decode 失敗・hook 例外時の fail-open、
+TMoreCompact decode → TCompact 再送出、無変更時の元バイト列保持を
+検証する。linejs結合テスト（QR/emailログイン、profile〜送信〜
 新着、`/enc` 経由、token refresh、OBS、compact送信、Square RPC一式、
 channel token発行〜note REST一式、proxy経由の Square/note）も含む。
 
@@ -679,7 +825,9 @@ channel token発行〜note REST一式、proxy経由の Square/note）も含む�
   実アプリのALPN提示と下流h2終端の受理（いずれも実機確認待ち）。
   h1降格時の `/PUSH/1/subs` は上流120秒idleタイムアウトとみられる
   切断が実測されており、第1段階（上流h1）では解消しない
-  （上記「HTTP/2」節）。
+  （上記「HTTP/2」節）。`/PUSH/` sync書き換えの TCompact 再送出を
+  実アプリが受理するか、実 TMoreCompact 応答の decode も未検証
+  （上記「/PUSH/ sync書き換え」節）。
 - 通話（PLANET UDP）と QUIC / HTTP/3 は対象外。上流TLS
   フィンガープリントは実アプリと異なる。
 - mock backend: call/timeline/LIFF なし、Squareは上記RPCのみ
