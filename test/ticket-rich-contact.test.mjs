@@ -108,7 +108,7 @@ test("generateUserTicket echoes args, reissue changes id, tickets resolve", asyn
 	const viaLinejs = await client.base.relation.findContactBySearchIdOrTicketV3({
 		searchId: "mock_stranger",
 	});
-	assert.equal(viaLinejs.mid, NON_FRIEND_MID);
+	assert.equal(viaLinejs.targetUserMid, NON_FRIEND_MID);
 	// An existing friend resolves by userid too.
 	const friend = await findRaw(token, 1, FRIENDS[0].userid);
 	assert.equal(friend[0][1], FRIENDS[0].mid);
