@@ -310,6 +310,22 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   `getContacts` / `getContactsV2` / `getContactsV3` でのみ引け、
   `getAllContactIds` / `getUserFriendIds` / チャット一覧には出ない
   （プロフィールポップアップの非友達表示QA用。未知midは応答から欠ける）。
+  user ticket / 友達追加: Talk `/S4` `generateUserTicket`
+  （`expirationTime` / `maxUseCount` をecho、再発行でid変化）+
+  Relation `/RE4` `findContactBySearchIdOrTicketV3`
+  （searchIdはseed userid照合、ticketは発行済みticket照合 →
+  `GetContactV3Response`、`friendDetail` は未追加なら `notFriend`、
+  不明は例外）+ `addFriendByMid`（非友達seedをfriendsへ移動し
+  `getUserFriendIds` / `getContactsV3` / `getAllContactIds` に反映、
+  再追加は冪等、不明midは例外、`trackingMeta` のfid/hintと
+  `reference` は `/__mock__/requests` に残る）。seed ticket
+  `mock-user-ticket-1` と発行ticketはどちらも非友達seedへ解決する
+  ので、生成→解決→追加の一周QAが通る（実サーバーでは自分のticketは
+  自分へ解決するはずで、これはmockの都合。旧ticketの無効化有無・
+  `expirationTime` の単位は未検証）。`addFriendByMid` はtyped
+  schema登録済み（`re4.addFriendByMid`）、
+  `findContactBySearchIdOrTicketV3` は linejs-types にschemaが無い
+  ためhandlerではfid形式のまま。
 - LEGY `/enc`: mock鍵ペアで復号・暗号化応答。公開鍵は
   `GET /__mock__/legy-public-key`。**無改変linejsはLINE公開鍵へ暗号化する
   ため復号できず、実サーバー同様に空404を返す**（mockクライアントは
@@ -483,6 +499,16 @@ plain HTTP `http://127.0.0.1:8917`。linejs-app からは base URL として
   メンション（MENTION）・replacee（REPLACE）・Flex（contentType 22、
   悪意ある例含む）seed。Talkは `getPreviousMessagesV2WithRequest`、
   Squareは `fetchSquareChatEvents` BACKWARDで全件遡れる。
+  グループ中盤（最終メッセージ・未読は不変）に CONTACT
+  （contentType 13: 友達形 / 非友達形 `NON_FRIEND_MID` / vCard形）と
+  RICH（contentType 17: 基本=canvas+draw+web listener /
+  `javascript:` linkUri / sendMessage+postback / 壊れた
+  `MARKUP_JSON` / `ALT_TEXT` のみ）seedもある。RICH画像URL
+  （`DOWNLOAD_URL` / `MARKUP_JSON` の `imageUrl`）はmockサーバーの
+  baseUrlへ置換されて `/mock/rich/*`（1x1 PNG）に到達するが、
+  **http**（`http://127.0.0.1:<port>/mock/rich/...`）なので、
+  httpsのみ許可するクライアント側画像ポリシーとは衝突する
+  （その場合はフォールバック表示のQAになる）。
 - compact送信 `/CA5`（平文）/ `/ECA5`（E2EE）。
 - OBS: `POST /r/{talk,g2}/m/reqseq`（平文メディア、メッセージ作成）、
   `POST /r/talk/m/<id>`（予約IDへ添付）、

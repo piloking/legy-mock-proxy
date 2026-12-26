@@ -2903,6 +2903,7 @@ export const RPC_SCHEMA_MAP = {
 	"pfs4.getUsersMappedByProfile": { args: "getUsersMappedByProfile_args", result: "getUsersMappedByProfile_result" },
 	"pfs4.mapProfileToUsers": { args: "mapProfileToUsers_args", result: "mapProfileToUsers_result" },
 	"pfs4.updateProfileAttributes": { args: "updateProfileAttributes_args", result: "updateProfileAttributes_result" },
+	"re4.addFriendByMid": { args: "addFriendByMid_args", result: "addFriendByMid_result" },
 	"re4.getContactCalendarEvents": { args: "getContactCalendarEvents_args", result: "getContactCalendarEvents_result" },
 	"re4.getContactsV3": { args: "getContactsV3_args", result: "getContactsV3_result" },
 	"re4.getFriendDetails": { args: "getFriendDetails_args", result: "getFriendDetails_result" },

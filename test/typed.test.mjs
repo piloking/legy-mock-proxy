@@ -579,10 +579,10 @@ test("typed: createSession named request/response", async (t) => {
 	});
 	const { data } = await rpc(mock, "/acct/lgn/sq/v1", "createSession", [[12, 1, []]]);
 	assert.equal(seen.typed, true);
-	// The empty request struct is omitted on the wire, so args is {}
-	// and arg1 undefined (fid form would give arg1 {}).
-	assert.deepEqual(seen.args, {});
-	assert.equal(seen.arg1, undefined);
+	// The empty request struct is present on the wire, so args
+	// carries it as {} (fid form gives arg1 {} the same way).
+	assert.deepEqual(seen.args, { request: {} });
+	assert.deepEqual(seen.arg1, {});
 	assert.match(data[0][1], /^mock-auth-session-.+-typed$/);
 });
 

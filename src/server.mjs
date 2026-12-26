@@ -5,7 +5,10 @@
 // - Answers Thrift RPC (compact protocol 4, binary protocol 3) for QR and
 //   email login, profile, friends, chats, message history, send/react/
 //   unsend/mark-read, sync polling, E2EE key registration/negotiation and
-//   token refresh, profile attributes, group invite/leave/ticket.
+//   token refresh, profile attributes, group invite/leave/ticket,
+//   user ticket issue (generateUserTicket) and Relation friend
+//   search/add (findContactBySearchIdOrTicketV3 / addFriendByMid
+//   on /RE4, resolving to the non-friend seed).
 //   Square RPC on /SQ1 (joined squares/chats, members, member admin
 //   update/search/approve/reject, leave, create/invite/join/ticket,
 //   fetchSquareChatEvents, fetchMyEvents, send/mark-read/react/unsend,
@@ -80,7 +83,7 @@ import {
 	randomBytes,
 } from "node:crypto";
 import { readMessage, writeMessage, writeStruct } from "./thrift.mjs";
-import { seedState, SELF_MID } from "./seed.mjs";
+import { MOCK_BASE_URL_PLACEHOLDER, NON_FRIEND_MID, seedState, SELF_MID } from "./seed.mjs";
 import { LIFF_APP_HTML } from "./liff-app.mjs";
 import { encryptE2EETextV2, generateE2EEKeyPair } from "./e2ee.mjs";
 import {
@@ -1034,6 +1037,31 @@ export class LegyMock {
 			const chatMids = args?.[1]?.[1] ?? [];
 			return { chatMidCount: chatMids.length, chatMids: [...chatMids] };
 		}
+		if (name === "generateUserTicket") {
+			return { expirationTime: args?.[3], maxUseCount: args?.[4] };
+		}
+		if (name === "findContactBySearchIdOrTicketV3") {
+			// Mock searchId / ticket values only, for QA assertions
+			// on which union branch the client sent.
+			const identifier = args?.[1]?.[1] ?? {};
+			return identifier[1] !== undefined
+				? { searchId: identifier[1] }
+				: { ticket: identifier[2] };
+		}
+		if (name === "addFriendByMid") {
+			// trackingMeta union fid (3 bySearchId / 4 byUserTicket)
+			// and its hint, so QA can verify the provenance the
+			// client sent. Mock values only.
+			const req = args?.[1] ?? {};
+			const meta = req[3]?.[2] ?? {};
+			const fid = Object.keys(meta)[0];
+			return {
+				userMid: req[2],
+				reference: req[3]?.[1],
+				trackingMetaFid: fid === undefined ? undefined : Number(fid),
+				trackingMetaHint: fid === undefined ? undefined : meta[fid]?.[1],
+			};
+		}
 		return {};
 	}
 
@@ -1781,8 +1809,56 @@ export class LegyMock {
 		];
 	}
 
+	/**
+	 * GetContactV3Response fields, shared by getContactsV3 and
+	 * findContactBySearchIdOrTicketV3. friendDetail (fid 4 union):
+	 * 3 notFriend for non-friend contacts, 2 bot for the official
+	 * account, 1 user otherwise -- so addFriendByMid's state
+	 * transition is visible here too.
+	 * @param {MockFriend} f @returns {NestedArray}
+	 */
+	#contactV3Fields(f) {
+		return [
+			[11, 1, f.mid],
+			[8, 2, f.official ? 2 : 1], // userType BOT / USER
+			[
+				12,
+				3,
+				[
+					[10, 1, Date.now()],
+					[11, 2, f.displayName],
+					[11, 3, `/mock/profile/${f.userid}.jpg`],
+				],
+			],
+			[
+				12,
+				4,
+				f.nonFriend
+					? [[12, 3, []]] // notFriend (empty struct)
+					: f.official
+						? [[12, 2, [[10, 1, 1766000000000]]]] // bot
+						: [[12, 1, [[10, 1, 1766000000000]]]], // user
+			],
+		];
+	}
+
 	/** @param {MockMessage} m @returns {NestedArray} */
 	#messageFields(m) {
+		// Seed RICH image URLs carry MOCK_BASE_URL_PLACEHOLDER;
+		// substitute this server's baseUrl so they resolve to the
+		// /mock/* PNG route (http -- see seed.mjs).
+		const meta = {
+			...(m.contentMetadata ?? {}),
+			...(m.unsent && m.toType !== 4 ? { UNSENT: "true" } : {}),
+		};
+		for (const key of Object.keys(meta)) {
+			if (typeof meta[key] === "string" && meta[key].includes(MOCK_BASE_URL_PLACEHOLDER)) {
+				meta[key] = meta[key].replaceAll(
+					MOCK_BASE_URL_PLACEHOLDER,
+					this.baseUrl ?? "http://127.0.0.1:8917",
+				);
+			}
+		}
 		return [
 			[11, 1, m.from],
 			[11, 2, m.to],
@@ -1797,9 +1873,7 @@ export class LegyMock {
 			[11, 10, m.unsent && m.toType === 4 ? undefined : m.text],
 			[2, 14, m.hasContent ?? false],
 			[8, 15, m.contentType],
-			[13, 18, [11, 11, m.unsent && m.toType !== 4
-				? { ...(m.contentMetadata ?? {}), UNSENT: "true" }
-				: (m.contentMetadata ?? {})]],
+			[13, 18, [11, 11, meta]],
 			[3, 19, 0],
 			[15, 20, [11, m.chunks]],
 			[11, 21, m.relatedMessageId],
@@ -2814,7 +2888,7 @@ export class LegyMock {
 		const liffId = String(req[1] ?? "mock-liff");
 		// LiffContext union must carry exactly one slot: 1 none
 		// (empty struct), 2 chat, 3 squareChat. An empty union
-		// (writer omitted the empty none struct) is a protocol
+		// (client writer omitted the empty none struct) is a protocol
 		// error on the real server; mirror that here.
 		const context = req[2] ?? {};
 		const contextSlots = [1, 2, 3].filter((fid) => context[fid] !== undefined);
@@ -3579,20 +3653,67 @@ export class LegyMock {
 				const responses = targets
 					.map((t) => this.#contactOf(t[1]))
 					.filter(Boolean)
-					.map((f) => [
-						[11, 1, f.mid],
-						[8, 2, f.official ? 2 : 1], // userType BOT / USER
-						[
-							12,
-							3,
-							[
-								[10, 1, Date.now()],
-								[11, 2, f.displayName],
-								[11, 3, `/mock/profile/${f.userid}.jpg`],
-							],
-						],
-					]);
+					.map((f) => this.#contactV3Fields(f));
 				return { fields: [[12, 0, [[15, 1, [12, responses]]]]] };
+			}
+			case "generateUserTicket": {
+				// Talk /S4: args { 3: expirationTime i64,
+				// 4: maxUseCount i32 } -> Ticket { 1: id,
+				// 10: expirationTime, 21: maxUseCount }, echoing the
+				// request values (their real units/limits are
+				// unverified). The issued ticket is registered in
+				// userTickets resolving to NON_FRIEND_MID, sharing
+				// the seed USER_TICKET's target so generate ->
+				// findContact -> addFriend runs one round; reissue
+				// changes the id and older tickets stay valid.
+				const id = `mock-user-ticket-${++S.ticketSeq}`;
+				S.userTickets[id] = NON_FRIEND_MID;
+				return {
+					fields: [[12, 0, [
+						[11, 1, id],
+						[10, 10, args?.[3]],
+						[8, 21, args?.[4]],
+					]]],
+				};
+			}
+			case "findContactBySearchIdOrTicketV3": {
+				// Relation /RE4: request { 1: identifier union
+				// { 1: searchId, 2: ticket } } -> GetContactV3Response
+				// (friendDetail notFriend while unadded). searchId
+				// matches the seed userid; ticket matches issued
+				// userTickets. Unknown identifier is an exception.
+				const identifier = arg1[1] ?? {};
+				let f;
+				if (typeof identifier[1] === "string") {
+					f = [...S.friends, ...(S.contacts ?? [])]
+						.find((c) => c.userid === identifier[1]);
+				} else if (typeof identifier[2] === "string") {
+					const mid = S.userTickets[identifier[2]];
+					f = mid ? this.#contactOf(mid) : undefined;
+				}
+				if (!f) return { exception: [5, "mock: contact not found"] };
+				return { fields: [[12, 0, this.#contactV3Fields(f)]] };
+			}
+			case "addFriendByMid": {
+				// Relation /RE4: request { 1: reqSeq, 2: userMid,
+				// 3: tracking { 1: reference, 2: trackingMeta union } }
+				// -> empty AddFriendByMidResponse. Moves a non-friend
+				// contact into friends (getUserFriendIds /
+				// getContactsV3 / getAllContactIds reflect it);
+				// re-adding a friend is idempotent; unknown mid is
+				// an exception. trackingMeta fid/hint land in the
+				// request log via #rpcLogSummary.
+				const mid = arg1[2];
+				if (!this.#contactOf(mid)) {
+					return { exception: [5, "mock: contact not found"] };
+				}
+				const index = (S.contacts ?? []).findIndex((c) => c.mid === mid);
+				if (index >= 0) {
+					const [contact] = S.contacts.splice(index, 1);
+					delete contact.nonFriend;
+					S.friends.push(contact);
+				}
+				return { fields: [[12, 0, []]] };
 			}
 			default:
 				return { exception: [117, `mock: NOT_AVAILABLE_API ${name} (${path})`] };
@@ -6709,6 +6830,7 @@ export class LegyMock {
 				profile: S.profile,
 				friends: S.friends,
 				contacts: S.contacts ?? [],
+				userTickets: S.userTickets,
 				chats: S.chats,
 				squares: S.squares,
 				squareChats: S.squareChats,
