@@ -3,7 +3,8 @@
 LINE legy サーバーのモック + MITM proxy。フロー単位（host / path / method /
 thrift method）で **通過 (passthrough) / 書き換え (rewrite) / 全mock (mock)**
 を混在でき、補助として **tunnel**（TLS終端せず盲目転送）を持つ。
-設計は [DESIGN.md](DESIGN.md)。
+設計は [DESIGN.md](DESIGN.md)、HTTP/2対応は
+[HTTP2-DESIGN.md](HTTP2-DESIGN.md)（v0.8.0で第1段階＝下流h2終端を実装）。
 
 対象は2種:
 
@@ -50,7 +51,7 @@ node bin/legy-mock-proxy.mjs start --preset observe --log
 | `--admin-token TOKEN` | admin APIトークン（`x-admin-token` ヘッダ） |
 | `--upstream-insecure` | 上流TLS証明書を検証しない（明示時のみ） |
 | `--upstream-map host=http://127.0.0.1:PORT,...` | 上流をローカルmock等へ差し替え（自己完結の通過/書き換え確認用。config JSONの `upstreamMap` でも可） |
-| `--log` | flowをstdoutへ |
+| `--log` | flowをstdoutへ（streaming経路は開始時にも `(streaming)` 付きで1行、完了時に通常形式で1行） |
 
 ## config.js とライブラリAPI（mock.on）
 
@@ -185,7 +186,9 @@ await mock.listen(8917, "127.0.0.1");
   genericツリーで lossless に再encodeする。
 - rewrite 対象は 8 MiB 以下のみバッファ。超えたら passthrough に落ちて
   flowログに残る。push/long-poll（`/P4` `/SYNC4` `/PUSH/`）と OBS
-  大容量はストリーミング転送（全バッファしない）。
+  大容量はストリーミング転送（`onResponse` hookやrewrite ruleが
+  あっても全バッファしない。その代わりstreaming経路にhook/rewriteは
+  効かない）。
 
 ### 見える範囲（正直な線引き）
 
@@ -200,6 +203,38 @@ await mock.listen(8917, "127.0.0.1");
 
 実アプリの `/enc` は AES鍵が LINE 公開鍵で RSA-OAEP wrap されており
 秘密鍵が無いため内側は復号不可。HTTP層の素通しのみ。
+
+### HTTP/2（下流終端、第1段階）
+
+v0.8.0から下流（実アプリ側）ALPN `h2, http/1.1` が既定ON。CONNECT後・
+TLS直接のどちらでも、h2で来た接続を終端して既存のflow単位処理
+（passthrough / rewrite / mock振り分け / block / delay）に流す。
+上流（実legy側）とmock backendは **HTTP/1.1へ翻訳** する
+（第2段階で `/PUSH/` + streaming経路の上流h2化を予定。通常RPC・OBSは
+h1上流のままにする想定）。flowログには下流の `httpVersion`
+（`"2.0"` / `"1.1"`）が記録される。
+
+- `/PUSH/` の全二重ストリームは下流h2 stream ↔ 上流h1 chunked
+  全二重で中継する。streamのcancelは上流リクエストへ伝播する。
+- h1↔h2変換では疑似ヘッダ（`:authority` 等からhostを導出）と
+  connection系ヘッダ（`connection` / `transfer-encoding` / `te` /
+  `trailer` / `upgrade` 等）を正規化し、flowのheadersにも疑似ヘッダは
+  混ぜない。
+- 実測（2026-12-27、ユーザー実機、h1降格時）: `/PUSH/1/subs` は
+  h1でも即拒否されず、約236秒維持された1件があった一方、別の
+  17件は全て502 `socket hang up` で、`durationMs` が全て
+  120〜121秒に一致した（legy-us.aws 11件・legy-backup 6件、開始は
+  約1.5秒間隔で並行）。proxy側timeoutは無効化済みのため、上流の
+  120秒idleタイムアウトとみられる。h2のPINGに相当するkeepaliveが
+  上流h1へ伝わらないため、アプリ側pingが来ず切られる可能性がある。
+  236秒の1件は途中のsync活動でidleが延びた形と整合する。
+  **第1段階（下流h2終端・上流h1）ではこの上流側idle切断は
+  解消しない**（上流がh1のままではPINGを送れないため）。
+  解消は第2段階の上流h2化による。
+- 未検証: 実アプリがALPNで何を提示するか、h2終端を実アプリが
+  受理するか（証明書pinningの有無を含む）は実機確認待ち。
+  QUIC / HTTP/3 は範囲外で、UDP 443 DROPによるTCP/TLS fallback前提を
+  維持する。
 
 ## admin API（proxy、loopbackのみ）
 
@@ -254,7 +289,8 @@ flowログの token類（`x-line-access` 等）は既定でマスク。
    （admin APIで実行時切替可）。
 
 上流解決は hosts汚染回避のため DoH（既定 1.1.1.1 dns-json）で行い、
-SNI/Host は元のhostのまま送る。ALPNは下流・上流とも http/1.1 のみ。
+SNI/Host は元のhostのまま送る。ALPNは下流 `h2, http/1.1`（既定ON）、
+上流は http/1.1 のみ（第1段階。第2段階で `/PUSH/` 等の上流h2化を予定）。
 
 ## mock backend（全mock / linejs-app 用）
 
@@ -596,7 +632,13 @@ npm test
 実サーバー・実アカウントには接続しない自己完結構成。上流役に別インスタンスの
 mockを立て、curl `--cacert` / Nodeクライアントを proxy 経由で通し、
 passthrough・部分mock・thrift field書き換え・tunnel・pinning fallback・
-admin切替を検証する。linejs結合テスト（QR/emailログイン、profile〜送信〜
+admin切替を検証する。HTTP/2は `test/http2.test.mjs` で、CONNECT後
+socketを `http2.connect` の `createConnection` に渡すh2クライアントから
+thrift passthrough（flow `httpVersion="2.0"`）・rewrite・mock振り分け・
+`/PUSH/` 全二重のh1上流中継・h1回帰（`httpVersion="1.1"`）・
+ヘッダ正規化（connection系除去、`:authority` host導出）・cancel伝播・
+`onResponse` 設定時もstreaming応答が逐次届くこと・`--log` の
+streaming開始行を検証する。linejs結合テスト（QR/emailログイン、profile〜送信〜
 新着、`/enc` 経由、token refresh、OBS、compact送信、Square RPC一式、
 channel token発行〜note REST一式、proxy経由の Square/note）も含む。
 
@@ -608,12 +650,16 @@ channel token発行〜note REST一式、proxy経由の Square/note）も含む�
 - proxyは token と平文（E2EE・実 `/enc` 内側を除く）を見る立場になる。
   CA秘密鍵（`~/.legy-mock-proxy/ca-key.pem`、0600）とキャプチャの保管に注意。
 - 未検証: LINEアプリの pinning 有無、system proxy 尊重の有無、
-  ALPN http/1.1 強制でのアプリ動作（いずれも実機確認待ち）。
-- 通話（PLANET UDP）と QUIC は対象外。上流TLSフィンガープリントは
-  実アプリと異なる。
+  実アプリのALPN提示と下流h2終端の受理（いずれも実機確認待ち）。
+  h1降格時の `/PUSH/1/subs` は上流120秒idleタイムアウトとみられる
+  切断が実測されており、第1段階（上流h1）では解消しない
+  （上記「HTTP/2」節）。
+- 通話（PLANET UDP）と QUIC / HTTP/3 は対象外。上流TLS
+  フィンガープリントは実アプリと異なる。
 - mock backend: call/timeline/LIFF なし、Squareは上記RPCのみ
   （スレッド・announcement・SquareChat作成/削除等は
   NOT_IMPLEMENTED）、
   note REST契約は実サーバー未検証、group E2EE鍵は
-  `E2EE_RETRY_PLAIN`、状態はメモリ内のみ、push `/PUSH`（HTTP/2）は
-  未実装で sync polling を使う。
+  `E2EE_RETRY_PLAIN`、状態はメモリ内のみ。mock backend自体の
+  push `/PUSH` 配信は未実装で sync polling を使う（proxyの下流h2
+  終端・上流h1中継とは別）。
