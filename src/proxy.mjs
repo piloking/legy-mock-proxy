@@ -190,7 +190,7 @@ export class LegyProxy {
 		// Long-poll / push can idle for minutes (same as httpCore).
 		// headersTimeout/requestTimeout are not in the http2 types; set
 		// them anyway in case the compatibility layer reads them.
-		this.h2Core.timeout = 0;
+		/** @type {any} */ (this.h2Core).timeout = 0;
 		/** @type {any} */ (this.h2Core).headersTimeout = 0;
 		/** @type {any} */ (this.h2Core).requestTimeout = 0;
 	}

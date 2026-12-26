@@ -344,7 +344,8 @@ Node公式ドキュメント v22.14.0 で確認、一部 Node v24.22.1 で実測
   （connection系除去、`:authority` host導出、set-cookie配列）・
   cancel伝播・`onResponse` 設定時もstreaming応答が逐次届くこと・
   `--log` streaming開始行。
-- curl `--http2`（既存 curl テストの転用）で実クライアント検証は未実施。
+- curl `--http2`（CONNECT経由、CA指定）で実クライアント検証済み
+  （http_version=2、上流h1.1中継、flow `httpVersion="2.0"`）。
 - 上流h2 fixture は現状なし。第2段階でテスト内に
   `http2.createSecureServer` の upstream 役を新設し、全二重
   ストリーム（PUSH 形式フレームの時間差送出）・GOAWAY・cancel を
