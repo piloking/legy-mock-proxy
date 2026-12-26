@@ -113,7 +113,7 @@ export class PushFrameParser {
  * when the payload does not match the format exactly (short header,
  * nonzero reserved byte, thriftLen not matching the remaining length).
  */
-/** @param {Buffer} payload @returns {{requestId:number,serviceType:number,thrift:Buffer}|null} */
+/** @param {Buffer | Uint8Array} payload @returns {{requestId:number,serviceType:number,thrift:Buffer}|null} */
 export function parseSignOnRequest(payload) {
 	if (!Buffer.isBuffer(payload) && !(payload instanceof Uint8Array)) return null;
 	const buf = asBuffer(payload, "sign-on request payload");

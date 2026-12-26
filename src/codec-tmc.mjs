@@ -245,13 +245,11 @@ class Decoder {
 				const header = r.byte();
 				const elemType = TTYPE_OF_COMPACT[header & 0x0f];
 				if (elemType === undefined) throw new Error("tmc: invalid list element type");
-				let size = header >> 4;
-				if (size === 15) {
+				let size = BigInt(header >> 4);
+				if (size === 15n) {
 					const wide = r.varint();
 					if (wide < 15n) throw new Error("tmc: non-canonical list header");
 					size = wide;
-				} else {
-					size = BigInt(size);
 				}
 				// Every element occupies at least one byte on the wire.
 				if (size > BigInt(r.remaining)) throw new Error("tmc: list size out of range");

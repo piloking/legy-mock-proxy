@@ -357,6 +357,20 @@ export interface PushSyncContext {
 	raw: Record<string, any>;
 }
 
+/** Proxy hook object (config.js `proxy.hook` / `--hook` file exports). */
+export interface ProxyHook {
+	onRequest?: (ctx: Record<string, any>) => void | Promise<void>;
+	onResponse?: (ctx: Record<string, any>) => void | Promise<void>;
+	/** Rewrite upstream-bound /PUSH/ sync responses. */
+	onSync?: (
+		ctx: PushSyncContext,
+	) => void | Record<string, any> | null | Promise<void | Record<string, any> | null>;
+	/** Observe / rewrite individual /PUSH/ frames. */
+	onPushFrame?: (
+		ctx: PushFrameContext,
+	) => void | Buffer | null | Promise<void | Buffer | null>;
+}
+
 /** config.js shape (see CONFIG-DESIGN.md). All sections optional. */
 export interface MockConfig {
 	/**
@@ -390,18 +404,7 @@ export interface MockConfig {
 		host?: string;
 		connectPort?: number;
 		tlsPort?: number;
-		hook?: {
-			onRequest?: (ctx: Record<string, any>) => void | Promise<void>;
-			onResponse?: (ctx: Record<string, any>) => void | Promise<void>;
-			/** Rewrite upstream-bound /PUSH/ sync responses. */
-			onSync?: (
-				ctx: PushSyncContext,
-			) => void | Record<string, any> | null | Promise<void | Record<string, any> | null>;
-			/** Observe / rewrite individual /PUSH/ frames. */
-			onPushFrame?: (
-				ctx: PushFrameContext,
-			) => void | Buffer | null | Promise<void | Buffer | null>;
-		};
+		hook?: ProxyHook;
 		allow?: string[];
 		/** Capture file path (NDJSON flow log). */
 		capture?: string;

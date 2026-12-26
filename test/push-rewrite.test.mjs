@@ -3,10 +3,9 @@
 // time-delayed, split sends (the mock backend cannot stream PUSH);
 // client goes through the proxy (absolute-form h1 for most cases,
 // CONNECT + ALPN h2 for the downstream-h2 case). Talk responses are
-// TCompact here: decodeTmcTree returning null for them (and for the
-// garbage body) must fall through to TCompact / passthrough without
-// crashing; real TMoreCompact input is re-verified after the TMC
-// decoder merges.
+// mostly TCompact here (decodeTmcTree returning null for them must
+// fall through to TCompact); one case feeds a real TMoreCompact
+// sync_result and checks the TCompact re-send.
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -529,4 +528,83 @@ test("config.js proxy.hook accepts onSync/onPushFrame, rejects non-functions", a
 		proxy: { hook: { onSync: "nope" } },
 	};\n`);
 	await assert.rejects(loadConfigFile(badPath), /proxy\.hook\.onSync must be a function/);
+});
+
+// Minimal TMoreCompact encoder for one sync_result (bare struct, no
+// message header): fid0 success { fid1 operationResponse {
+// fid1 operations: list<op>, fid2 hasMoreOps }, op { fid1 revision,
+// fid3 type, fid20 message { fid1 from, fid10 text } }.
+function tmcSyncResultThrift(text) {
+	const HUFFMAN = { 2: "1011", 8: "01", 10: "00", 11: "10100", 12: "1101", 15: "1100" };
+	const types = [12, 12, 15, 10, 8, 12, 11, 11, 2];
+	const bits = types.map((t) => HUFFMAN[t]).join("");
+	const header = Buffer.alloc(Math.ceil(bits.length / 8));
+	for (let i = 0; i < bits.length; i++) {
+		if (bits[i] === "1") header[i >> 3] |= 0x80 >> (i & 7);
+	}
+	const varint = (value) => {
+		let v = BigInt(value);
+		const out = [];
+		do {
+			let b = Number(v & 0x7fn);
+			v >>= 7n;
+			if (v > 0n) b |= 0x80;
+			out.push(b);
+		} while (v > 0n);
+		return Buffer.from(out);
+	};
+	const zigzag = (value) => {
+		const v = BigInt(value);
+		return varint((v << 1n) ^ (v >> 63n));
+	};
+	const bitmap = (fids) => varint(fids.reduce((bits, fid) => bits | (1n << BigInt(fid)), 0n));
+	const str = (value) => Buffer.concat([varint(Buffer.byteLength(value)), Buffer.from(value)]);
+	const body = Buffer.concat([
+		bitmap([0]),
+		bitmap([1]),
+		bitmap([1, 2]),
+		Buffer.from([(1 << 4) | 12]), // operations: list<struct>, 1 item
+		bitmap([1, 3, 20]),
+		zigzag(101),
+		zigzag(26),
+		bitmap([1, 10]),
+		str("u123"),
+		str(text),
+		varint(0), // hasMoreOps false
+	]);
+	return Buffer.concat([
+		Buffer.from([1, 2, 3]),
+		varint(header.length),
+		header,
+		varint(0), // empty string table
+		body,
+	]);
+}
+
+test("onSync: TMoreCompact Talk response is decoded and re-sent as TCompact", async (t) => {
+	const seen = [];
+	const hook = {
+		onSync(ctx) {
+			seen.push(ctx);
+			ctx.result.success.operationResponse.operations[0].message.text = "tmc-rewritten";
+		},
+	};
+	const { proxy, upstreamState, clients } = await setup(t, {
+		hook,
+		onUpstreamFrame(frame, api) {
+			if (frame.type === 2) {
+				for (const f of signOnResponseFrames(1, tmcSyncResultThrift("hello"))) api.send(f);
+			}
+		},
+	});
+	const client = openPushClient(clients, proxy);
+	const received = await client.collector();
+	client.send(signOnRequestFrame(1, 8, syncRequestThrift()));
+	const frames = await received.waitForFrames((fs) => fs.length >= 1, "tmc sync response");
+	assert.equal(seen.length, 1);
+	assert.equal(seen[0].service, "talk");
+	// Re-sent as TCompact: readable by the plain thrift reader.
+	assert.equal(operationsOf(reassemble(frames, 1))[0][20][10], "tmc-rewritten");
+	client.end();
+	upstreamState.api.end();
 });
