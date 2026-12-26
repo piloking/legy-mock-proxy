@@ -17,6 +17,7 @@ import { RuleEngine, applyRewriteOps } from "./rules.mjs";
 import { Upstream } from "./upstream.mjs";
 import { FlowLog, maskHeaders } from "./flowlog.mjs";
 import * as thriftCodec from "./codec-thrift.mjs";
+import { createPushRewritePair, hasPushHook } from "./push-rewrite.mjs";
 
 const REWRITE_LIMIT = 8 * 1024 * 1024;
 const STREAMING_PATHS = [/^\/P4/, /^\/P5/, /^\/NP4/, /^\/NP5/, /^\/SYNC4/, /^\/SYNC3/, /^\/PUSH\//];
@@ -43,7 +44,12 @@ const HOP_BY_HOP_HEADERS = new Set([
  * @property {CertificateAuthority} [ca]
  * @property {string} [caDataDir]
  * @property {string | import("./rules.mjs").RuleConfig} [rules] preset name | config
- * @property {{ onRequest?: (ctx: any) => any, onResponse?: (ctx: any) => any }} [hook]
+ * @property {{ onRequest?: (ctx: any) => any, onResponse?: (ctx: any) => any,
+ *   onSync?: (ctx: import("./push-rewrite.mjs").PushSyncContext) => any,
+ *   onPushFrame?: (ctx: import("./push-rewrite.mjs").PushFrameContext) => any }} [hook]
+ *   onSync/onPushFrame rewrite upstream-bound /PUSH/ streams frame by
+ *   frame (see src/push-rewrite.mjs); onRequest/onResponse do not
+ *   apply to streaming paths.
  * @property {Record<string, import("./upstream.mjs").UpstreamTarget>} [upstreamMap]
  * @property {string} [dohUrl]
  * @property {boolean} [upstreamInsecure]
@@ -552,11 +558,16 @@ export class LegyProxy {
 		// while the response is still pending).
 		/** @type {import("node:http").ClientRequest | null} */
 		let upstreamReq = null;
+		/** /PUSH/ rewrite pair for this flow, when active (below).
+		 * @type {ReturnType<typeof createPushRewritePair> | null} */
+		let pushRewrite = null;
 		let downstreamGone = false;
 		let finished = false;
 		const cancelUpstream = () => {
 			if (finished || downstreamGone) return;
 			downstreamGone = true;
+			pushRewrite?.requestTransform.destroy();
+			pushRewrite?.responseTransform.destroy();
 			upstreamReq?.destroy(new Error("downstream cancelled"));
 		};
 		res.on("close", () => {
@@ -675,6 +686,22 @@ export class LegyProxy {
 			outHeaders["content-length"] = String(outBody.length);
 		}
 
+		// /PUSH/ frame rewriting: only for upstream-bound flows
+		// (passthrough/rewrite; mock-bound PUSH is not rewritten) and
+		// only when the hook opts in. The pair is transport
+		// independent: downstream h1 and h2 both arrive here as
+		// req/res streams, upstream is h1 either way.
+		if (/^\/PUSH\//.test(path) && target === "upstream" && hasPushHook(this.hook)) {
+			pushRewrite = createPushRewritePair({
+				hook: this.hook,
+				host,
+				path,
+				log: this.options.log ?? false,
+				flowLog: this.flowLog,
+				changed,
+			});
+		}
+
 		/** @type {{ status?: number, error?: string, [k: string]: any }} */
 		let responseInfo;
 		try {
@@ -701,11 +728,15 @@ export class LegyProxy {
 						});
 			responseInfo = await new Promise((resolve, reject) => {
 				upstreamReq.on("response", (upstreamRes) => {
-					this.#forwardResponse(req, res, upstreamRes, rule, ctx, flow, changed, streaming)
+					this.#forwardResponse(req, res, upstreamRes, rule, ctx, flow, changed, streaming, pushRewrite)
 						.then(resolve, reject);
 				});
 				upstreamReq.on("error", (err) => {
 					req.unpipe(upstreamReq);
+					if (pushRewrite) {
+						req.unpipe(pushRewrite.requestTransform);
+						pushRewrite.requestTransform.unpipe(upstreamReq);
+					}
 					reject(err);
 				});
 				if (downstreamGone) {
@@ -713,7 +744,15 @@ export class LegyProxy {
 					upstreamReq.destroy(new Error("downstream cancelled"));
 				} else if (outBody) {
 					upstreamReq.end(outBody);
+				} else if (pushRewrite) {
+					// Full-duplex stream: send request headers now,
+					// not with the first frame, so the upstream can
+					// answer (and the client can wait for its headers
+					// before sending frames) without deadlock.
+					upstreamReq.flushHeaders?.();
+					req.pipe(pushRewrite.requestTransform).pipe(upstreamReq);
 				} else {
+					if (streaming) upstreamReq.flushHeaders?.();
 					req.pipe(upstreamReq);
 				}
 			});
@@ -731,7 +770,11 @@ export class LegyProxy {
 				// the client sees a truncation instead of hanging.
 				res.destroy();
 			}
-			responseInfo = { status: 502, error: err.message };
+			responseInfo = {
+				status: 502,
+				error: err.message,
+				...(pushRewrite ? { pushStats: { ...pushRewrite.stats } } : {}),
+			};
 		}
 		finished = true;
 
@@ -749,7 +792,7 @@ export class LegyProxy {
 		}
 	}
 
-	async #forwardResponse(req, res, upstreamRes, rule, ctx, flow, changed, streaming = false) {
+	async #forwardResponse(req, res, upstreamRes, rule, ctx, flow, changed, streaming = false, pushRewrite = null) {
 		const needsRewrite =
 			(rule.action === "rewrite" && rule.rewrite?.response?.length) ||
 			Boolean(this.hook?.onResponse);
@@ -769,7 +812,22 @@ export class LegyProxy {
 			// connection-specific headers throw on the h2 side.
 			const streamHeaders = normalizeHeaders(upstreamRes.headers);
 			writeHeadChecked(res, upstreamRes.statusCode, streamHeaders, upstreamRes);
+			// Streaming clients (PUSH) may wait for response headers
+			// before sending their first frame; do not hold the
+			// headers until the first upstream body chunk.
+			res.flushHeaders?.();
 			let bytes = 0;
+			if (pushRewrite) {
+				// Count bytes as emitted to the client (post-rewrite).
+				pushRewrite.responseTransform.on("data", (c) => (bytes += c.length));
+				await pipeThrough(upstreamRes, pushRewrite.responseTransform, res);
+				return {
+					status: upstreamRes.statusCode,
+					responseHeaders: streamHeaders,
+					responseBytes: bytes,
+					pushStats: { ...pushRewrite.stats },
+				};
+			}
 			upstreamRes.on("data", (c) => (bytes += c.length));
 			await pipe(upstreamRes, res);
 			return {
@@ -997,6 +1055,56 @@ function pipe(from, to) {
 		from.on("end", onEnd);
 		from.on("close", onFromClose);
 		from.on("error", onError);
+		to.on("close", onToClose);
+		to.on("error", onError);
+	});
+}
+
+/** pipe() through a Transform (the /PUSH/ response rewriter), with
+ * the same end/close/error semantics. */
+function pipeThrough(from, transform, to) {
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		const cleanup = () => {
+			transform.removeListener("end", onEnd);
+			from.removeListener("close", onFromClose);
+			from.removeListener("error", onError);
+			transform.removeListener("error", onError);
+			to.removeListener("close", onToClose);
+			to.removeListener("error", onError);
+		};
+		const done = (fn, value) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			if (fn === reject) {
+				from.unpipe(transform);
+				transform.unpipe(to);
+			}
+			fn(value);
+		};
+		const onEnd = () => done(resolve);
+		const onFromClose = () => {
+			// A complete upstream close is normal EOF; the transform
+			// end (above) settles. Only a premature close rejects.
+			if (from.complete === false) done(reject, new Error("upstream response closed prematurely"));
+		};
+		const onToClose = () => {
+			if (!to.writableEnded) {
+				from.destroy?.();
+				transform.destroy();
+				done(reject, new Error("downstream closed"));
+			}
+		};
+		const onError = (err) => done(reject, err);
+		from.pipe(transform).pipe(to);
+		// Resolve on the transform's readable end, not the upstream
+		// end: an async hook may still be processing the last frame
+		// (and updating pushStats) after upstream EOF.
+		transform.on("end", onEnd);
+		from.on("close", onFromClose);
+		from.on("error", onError);
+		transform.on("error", onError);
 		to.on("close", onToClose);
 		to.on("error", onError);
 	});

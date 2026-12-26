@@ -42,7 +42,9 @@ import { PRESETS } from "./rules.mjs";
  * @property {string} [host]
  * @property {number} [connectPort]
  * @property {number} [tlsPort]
- * @property {{ onRequest?: (ctx: any) => any, onResponse?: (ctx: any) => any }} [hook]
+ * @property {{ onRequest?: (ctx: any) => any, onResponse?: (ctx: any) => any,
+ *   onSync?: (ctx: any) => any, onPushFrame?: (ctx: any) => any }} [hook]
+ *   onSync/onPushFrame rewrite upstream-bound /PUSH/ streams
  * @property {string[] | string} [allow]
  * @property {string} [capture]
  * @property {boolean} [captureBodies]
@@ -206,7 +208,14 @@ function validateConfig(config, path) {
 		if (proxy[key] !== undefined && typeof proxy[key] !== "boolean") fail(`proxy.${key} must be a boolean`);
 	}
 	if (proxy.rules !== undefined && !Array.isArray(proxy.rules)) fail("proxy.rules must be an array");
-	if (proxy.hook !== undefined && !isObject(proxy.hook)) fail("proxy.hook must be an object { onRequest, onResponse }");
+	if (proxy.hook !== undefined && !isObject(proxy.hook)) {
+		fail("proxy.hook must be an object { onRequest, onResponse, onSync, onPushFrame }");
+	}
+	for (const key of ["onRequest", "onResponse", "onSync", "onPushFrame"]) {
+		if (proxy.hook?.[key] !== undefined && typeof proxy.hook[key] !== "function") {
+			fail(`proxy.hook.${key} must be a function`);
+		}
+	}
 	if (proxy.upstreamMap !== undefined && !isObject(proxy.upstreamMap)) fail("proxy.upstreamMap must be an object");
 	if (
 		proxy.allow !== undefined &&

@@ -306,6 +306,57 @@ export type RpcHandlerFor<K extends TypedRpcKey> = TypedRpcHandler<
 	RpcTypeMap[K][1]
 >;
 
+/**
+ * One /PUSH/ frame, for proxy hook onPushFrame. Called for every
+ * frame in both directions. Returning a Buffer replaces the payload
+ * and returning null drops the frame, but only for type 4 (push /
+ * push ack, e.g. the Square wakeup) and unknown types; for the
+ * control / sign-on types 0-3 the return value is ignored.
+ */
+export interface PushFrameContext {
+	host: string;
+	path: string;
+	direction: "request" | "response";
+	/** 0 status, 1 ping/ack, 2 sign-on request, 3 sign-on response,
+	 * 4 push/ack, anything else unknown. */
+	type: number;
+	/** Frame payload (a copy; return a Buffer to replace it). */
+	payload: Buffer;
+}
+
+/**
+ * One completed /PUSH/ sign-on response, for proxy hook onSync.
+ * result is the whole name-keyed result struct (sync_result:
+ * `{ success: { operationResponse: { operations: [...] } } }`,
+ * SquareService_fetchMyEvents_result:
+ * `{ success: { events: [...], syncToken } }`); request is the
+ * whole name-keyed args struct (`{ request: { lastRevision, ... } }`)
+ * or null when the sign-on request was not observed / did not
+ * decode; raw is the fid-keyed result. For an unknown serviceType
+ * (no schema) result/request stay fid-keyed.
+ *
+ * Mutate ctx.result in place (dropping/injecting operations is
+ * removing/adding array elements; revision consistency is the
+ * hook's responsibility), return a replacement result object,
+ * return null to drop the response, or return undefined with no
+ * mutation to pass the original frames through byte-for-byte.
+ * Throwing passes the original response through (fail-open).
+ * Rewritten responses are re-sent as TCompact even when the
+ * original was TMoreCompact.
+ */
+export interface PushSyncContext {
+	host: string;
+	path: string;
+	/** "talk" (serviceType 5/8), "square" (3), else the numeric
+	 * serviceType, or null when the request was not observed. */
+	service: "talk" | "square" | number | null;
+	serviceType: number | null;
+	requestId: number;
+	request: Record<string, any> | null;
+	result: Record<string, any>;
+	raw: Record<string, any>;
+}
+
 /** config.js shape (see CONFIG-DESIGN.md). All sections optional. */
 export interface MockConfig {
 	/**
@@ -342,6 +393,14 @@ export interface MockConfig {
 		hook?: {
 			onRequest?: (ctx: Record<string, any>) => void | Promise<void>;
 			onResponse?: (ctx: Record<string, any>) => void | Promise<void>;
+			/** Rewrite upstream-bound /PUSH/ sync responses. */
+			onSync?: (
+				ctx: PushSyncContext,
+			) => void | Record<string, any> | null | Promise<void | Record<string, any> | null>;
+			/** Observe / rewrite individual /PUSH/ frames. */
+			onPushFrame?: (
+				ctx: PushFrameContext,
+			) => void | Buffer | null | Promise<void | Buffer | null>;
 		};
 		allow?: string[];
 		/** Capture file path (NDJSON flow log). */

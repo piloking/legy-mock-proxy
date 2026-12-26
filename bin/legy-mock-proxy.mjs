@@ -179,12 +179,14 @@ async function main() {
 	if (settings.startProxy && settings.proxy) {
 		const { LegyProxy } = await import("../src/proxy.mjs");
 		// --hook file wins over the config hook object. The module may
-		// export onRequest/onResponse by name (as before) or as a
-		// default-exported object.
+		// export onRequest/onResponse/onSync/onPushFrame by name (as
+		// before) or as a default-exported object.
 		let hook = settings.proxy.hook;
 		if (values.hook) {
 			const mod = await import(pathToFileURL(resolve(values.hook)).href);
-			hook = mod.onRequest || mod.onResponse ? mod : (mod.default ?? mod);
+			hook = mod.onRequest || mod.onResponse || mod.onSync || mod.onPushFrame
+				? mod
+				: (mod.default ?? mod);
 		}
 		proxy = new LegyProxy({
 			mockPort: mock.port,
